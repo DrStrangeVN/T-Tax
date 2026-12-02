@@ -1,3 +1,4 @@
+import { isolatePreviewHtml, svgImageSource } from "../utils/preview-security.js"
 import React, { useEffect, useState, useCallback } from "react"
 import { Mail, FilePlus2, Landmark, FileSpreadsheet, RefreshCw, Download, X, Plus, Trash2, Clock } from "lucide-react"
 import {
@@ -635,7 +636,7 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
             </div>
 
             <div className="lg:col-span-7">
-              <iframe title="Outgoing Invoice Preview" srcDoc={invHtml} className="w-full h-[540px] rounded-[12px] bg-white border border-[var(--line)]" />
+              <iframe sandbox="" referrerPolicy="no-referrer" title="Outgoing Invoice Preview" srcDoc={isolatePreviewHtml(invHtml)} className="w-full h-[540px] rounded-[12px] bg-white border border-[var(--line)]" />
             </div>
           </div>
         )}
@@ -689,10 +690,7 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
 
                 {captcha && (
                   <div className="sm:col-span-2 flex items-center gap-3 p-3 rounded-[10px] bg-[var(--raised)] border border-[var(--line)]">
-                    <div
-                      className="bg-white rounded p-1 shrink-0"
-                      dangerouslySetInnerHTML={{ __html: captcha.svgContent }}
-                    />
+                    <img alt="CAPTCHA" src={svgImageSource(captcha.svgContent)} className="bg-white rounded p-1 shrink-0 max-w-[200px] h-12" />
                     <input
                       required
                       placeholder="Nhập chính xác mã CAPTCHA hiển thị bên trái"

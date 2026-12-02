@@ -88,10 +88,10 @@ app.whenReady().then(() => {
   let activeWorkspaceId = defaultWs.id
   const secrets = new SecretVault(userDataDir)
   const savedMcpToken = service.getAppData<{ bearerToken?: string }>(defaultWs.id, "mcp_host")?.bearerToken
-  const mcpHost = new TTaxLocalMcpHttpHost(service, savedMcpToken)
+  const mcpHost = new TTaxLocalMcpHttpHost(service, savedMcpToken ? secrets.decrypt(savedMcpToken) : undefined)
   mcpHost.setDefaultWorkspaceId(activeWorkspaceId)
-  if (!savedMcpToken) {
-    service.saveAppData(defaultWs.id, "mcp_host", { bearerToken: mcpHost.getStatus().bearerToken })
+  if (!savedMcpToken || !/^(os:|aes:)/.test(savedMcpToken)) {
+    service.saveAppData(defaultWs.id, "mcp_host", { bearerToken: secrets.encrypt(mcpHost.getStatus().bearerToken) })
   }
 
   protocol.handle("ttax-vault", async (req) => {
@@ -108,7 +108,9 @@ app.whenReady().then(() => {
         status: 200,
         headers: {
           "Content-Type": info.mimetype,
-          "Cache-Control": "private, max-age=300"
+          "Cache-Control": "private, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+          ...(/(?:html|xml|svg)/i.test(info.mimetype) ? { "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" } : {})
         }
       })
     } catch {

@@ -1,3 +1,4 @@
+import { isolatePreviewHtml } from "../utils/preview-security.js"
 import React, { useEffect, useMemo, useRef, useState, useCallback } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import {
@@ -872,7 +873,7 @@ export function TransactionsPage({
                 </div>
                 <div className="flex-1 min-h-[360px] rounded-[12px] border border-[var(--line)] bg-[var(--outer-rail)] overflow-hidden p-2">
                   {docPreview?.xmlHtml ? (
-                    <iframe title="Source XML" srcDoc={docPreview.xmlHtml} className="w-full h-full min-h-[340px] bg-white rounded-[8px]" />
+                    <iframe sandbox="" referrerPolicy="no-referrer" title="Source XML" srcDoc={isolatePreviewHtml(docPreview.xmlHtml)} className="w-full h-full min-h-[340px] bg-white rounded-[8px]" />
                   ) : docPreview?.rawUrl || docPreview?.base64 ? (
                     docPreview.mimetype === "application/pdf" ? (
                       <embed src={docPreview.rawUrl || docPreview.base64} type="application/pdf" className="w-full h-full min-h-[340px] rounded-[8px]" />

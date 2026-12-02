@@ -1,4 +1,6 @@
+import { isolatePreviewHtml } from "../utils/preview-security.js"
 import React, { useEffect, useState, useCallback, useMemo, useRef } from "react"
+import { useVirtualizer } from "@tanstack/react-virtual"
 import {
   Sparkles,
   Upload,
@@ -91,6 +93,8 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
   const [files, setFiles] = useState<UnsortedFileRow[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const selectedIdRef = useRef<string | null>(null)
+  const readyFileIdRef = useRef<string | null>(null)
+  const approvingRef = useRef(false)
   selectedIdRef.current = selectedId
 
   const [queueFilter, setQueueFilter] = useState<"all" | "pending" | "analyzed" | "clean_xml">("all")
@@ -107,6 +111,9 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
   const [rotateDeg, setRotateDeg] = useState(0)
   const [viewerWidth, setViewerWidth] = useState(560)
   const viewerSurfaceRef = useRef<HTMLDivElement | null>(null)
+  const queueScrollRef = useRef<HTMLDivElement | null>(null)
+  const [panMode, setPanMode] = useState(false)
+  const panRef = useRef<{ x: number; y: number; left: number; top: number } | null>(null)
 
   const [splitPct, setSplitPct] = useState<number>(() => readSplitPct())
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
@@ -251,6 +258,7 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
   )
 
   useEffect(() => {
+    readyFileIdRef.current = null
     if (!selectedId) return
     const file = files.find((f) => f.id === selectedId)
     if (!file) return
@@ -288,6 +296,7 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
         const parsed = JSON.parse(file.cachedParseResultJson) as DocumentAnalysisOutcome
         setAnalysis(parsed)
         applyOutcomeToForm(parsed, file.filename)
+        readyFileIdRef.current = selectedId
         return () => {
           active = false
         }
@@ -297,7 +306,8 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
     }
     setAnalysis(null)
     setShowAuditDetails(false)
-    setForm((prev) => ({ ...prev, name: file.filename }))
+    setForm({ name: file.filename, merchant: "", merchantTaxCode: "", direction: "input", invoiceSymbol: "", invoiceNumber: "", issuedAt: new Date().toISOString().slice(0, 10), currencyCode: workspace.baseCurrency || "VND", preTaxAmount: 0, vatRateCode: "10%", vatAmount: 0, totalAmount: 0, categoryCode: "other", projectCode: "general", paymentMethod: "Chuyển khoản", note: "", extra: {} })
+    readyFileIdRef.current = selectedId
     return () => {
       active = false
     }
@@ -364,6 +374,12 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
       return true
     })
   }, [files, queueFilter, queueSearch, parsedCacheById, cleanXmlIds])
+
+  const queueVirtualizer = useVirtualizer({ count: filteredFiles.length, getScrollElement: () => queueScrollRef.current, getItemKey: (index) => filteredFiles[index]!.id, estimateSize: () => 86, overscan: 8 })
+  useEffect(() => {
+    const index = filteredFiles.findIndex((file) => file.id === selectedId)
+    if (index >= 0) queueVirtualizer.scrollToIndex(index, { align: "auto" })
+  }, [selectedId, filteredFiles, queueVirtualizer])
 
   const handleUpload = async (fileList: FileList | null) => {
     if (!fileList?.length) return
@@ -458,7 +474,8 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
   }
 
   const handleApprove = useCallback(async () => {
-    if (!selectedId) return
+    if (!selectedId || readyFileIdRef.current !== selectedId || analyzingIds.has(selectedId) || approvingRef.current) return
+    approvingRef.current = true
     try {
       const approvedFileId = selectedId
       const curIdx = filteredFiles.findIndex((f) => f.id === selectedId)
@@ -488,8 +505,8 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
       )
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Lỗi duyệt chứng từ", "err")
-    }
-  }, [selectedId, filteredFiles, transport, workspace.id, form, analysis, onRefreshCounts, onToast, loadInbox])
+    } finally { approvingRef.current = false }
+  }, [selectedId, filteredFiles, transport, workspace.id, form, analysis, analyzingIds, debitAccountOverride, onRefreshCounts, onToast, loadInbox])
 
   const handleBatchApproveCleanXml = async () => {
     const selectedClean = cleanXmlIds.filter((id) => checkedIds.size === 0 || checkedIds.has(id))
@@ -506,7 +523,7 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
   }
 
   const handleSplitItems = async () => {
-    if (!selectedId || !analysis?.items?.length) return
+    if (!selectedId || readyFileIdRef.current !== selectedId || analyzingIds.has(selectedId) || !analysis?.items?.length) return
     try {
       const created = await transport.splitFileItems(workspace.id, selectedId, analysis.items as LineItemDTO[], {
         merchant: form.merchant,
@@ -560,9 +577,13 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
       const tag = (document.activeElement?.tagName ?? "").toUpperCase()
       const editable = (document.activeElement as HTMLElement | null)?.isContentEditable
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || editable) return
-      if (filteredFiles.length === 0) return
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || filteredFiles.length === 0) return
 
-      if (e.key === "j" || e.key === "J") {
+      const key = e.key.toLowerCase()
+      if (selectedId && key === "a") { e.preventDefault(); void handleApprove() }
+      else if (selectedId && key === "s" && analysis?.items?.length) { e.preventDefault(); void handleSplitItems() }
+      else if (selectedId && key === "r" && !analyzingIds.has(selectedId)) { e.preventDefault(); void runAnalyzeSingle(selectedId) }
+      else if (e.key === "j" || e.key === "J") {
         e.preventDefault()
         const idx = filteredFiles.findIndex((f) => f.id === selectedId)
         const next = filteredFiles[Math.min(filteredFiles.length - 1, idx + 1)]
@@ -576,7 +597,7 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [selectedId, filteredFiles, handleApprove])
+  })
 
   const startSplitResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
@@ -690,8 +711,10 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
-        {filteredFiles.map((f) => {
+      <div ref={queueScrollRef} className="flex-1 overflow-y-auto p-1.5">
+        <div style={{ height: queueVirtualizer.getTotalSize(), position: "relative" }}>
+        {queueVirtualizer.getVirtualItems().map((virtualRow) => {
+          const f = filteredFiles[virtualRow.index]!
           const active = f.id === selectedId
           const busy = analyzingIds.has(f.id)
           const parsed = parsedCacheById.get(f.id)
@@ -702,6 +725,9 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
           return (
             <div
               key={f.id}
+              ref={queueVirtualizer.measureElement}
+              data-index={virtualRow.index}
+              style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${virtualRow.start}px)`, paddingBottom: 8 }}
               className={`p-2 rounded-[9px] border transition-colors flex items-start gap-1.5 cursor-pointer ${
                 active
                   ? "bg-[var(--panel-solid)] border-[var(--cyan)]"
@@ -759,7 +785,9 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
             </div>
           )
         })}
+        </div>
       </div>
+      <div className="p-2 text-[10px] text-[var(--muted)] border-t border-[var(--line)]" title="Phím tắt chỉ hoạt động khi không nhập liệu">J/K: chuyển · A: duyệt · S: tách · R: AI</div>
     </div>
   )
 
@@ -798,6 +826,7 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
         </div>
 
         <div className="flex items-center gap-1 text-[11px] text-[var(--muted)]">
+          <button type="button" className={`gb ${panMode ? "hl" : ""}`} aria-pressed={panMode} onClick={() => setPanMode((v) => !v)} title="Bật/tắt kéo bản xem trước">Kéo</button>
           <button
             type="button"
             onClick={() => {
@@ -837,7 +866,7 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
             type="button"
             onClick={() => {
               setFitWidth(false)
-              setZoomPct((z) => Math.min(180, z + 20))
+              setZoomPct((z) => Math.min(300, z + 20))
             }}
             className="w-7 h-7 rounded-[7px] grid place-items-center border border-[var(--line)] hover:text-[var(--text)]"
             title="Phóng to"
@@ -855,11 +884,19 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
         </div>
       </div>
 
-      <div ref={viewerSurfaceRef} className="flex-1 min-h-0 overflow-auto p-3 bg-[var(--outer-rail)]">
+      <div className="relative flex-1 min-h-0">
+      <div ref={viewerSurfaceRef} className="h-full min-h-0 overflow-auto p-3 bg-[var(--outer-rail)]">
+        {panMode && <div className="absolute inset-0 z-10 cursor-grab active:cursor-grabbing touch-none" onPointerDown={(e) => {
+          const view = viewerSurfaceRef.current
+          if (!view) return
+          panRef.current = { x: e.clientX, y: e.clientY, left: view.scrollLeft, top: view.scrollTop }
+          e.currentTarget.setPointerCapture(e.pointerId)
+        }} onPointerMove={(e) => { const p = panRef.current; const view = viewerSurfaceRef.current; if (p && view) { view.scrollLeft = p.left - e.clientX + p.x; view.scrollTop = p.top - e.clientY + p.y } }} onPointerUp={() => { panRef.current = null }} onPointerCancel={() => { panRef.current = null }} /> }
         {previewMode === "paired_pdf" && (previewData.pairedUrl || previewData.pairedBase64) ? (
           <embed
             src={previewData.pairedUrl || previewData.pairedBase64}
             type="application/pdf"
+            style={{ width: fitWidth ? "100%" : `${zoomPct}%`, height: `${Math.max(520, 760 * (fitWidth ? 1 : zoomPct / 100))}px`, transform: `rotate(${rotateDeg}deg)`, transformOrigin: "center" }}
             className="w-full h-full min-h-[520px] rounded-[10px]"
           />
         ) : previewData.xmlHtml ? (
@@ -870,9 +907,9 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
             }}
             className="relative mx-auto"
           >
-            <iframe
+            <iframe sandbox="" referrerPolicy="no-referrer"
               title="XML Invoice Preview"
-              srcDoc={previewData.xmlHtml}
+              srcDoc={isolatePreviewHtml(previewData.xmlHtml)}
               style={{
                 width: "840px",
                 height: "760px",
@@ -887,6 +924,7 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
             <embed
               src={previewData.rawUrl || previewData.base64}
               type="application/pdf"
+              style={{ width: fitWidth ? "100%" : `${zoomPct}%`, height: `${Math.max(520, 760 * (fitWidth ? 1 : zoomPct / 100))}px`, transform: `rotate(${rotateDeg}deg)`, transformOrigin: "center" }}
               className="w-full h-full min-h-[520px] rounded-[10px]"
             />
           ) : (
@@ -905,6 +943,7 @@ export function UnsortedPage({ workspace, onRefreshCounts, onToast }: UnsortedPr
             <Eye size={18} className="mb-1" /> Đang tải bản xem trước...
           </div>
         )}
+      </div>
       </div>
     </div>
   )

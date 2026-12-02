@@ -1,7 +1,7 @@
 import { Hono } from "hono"
 import { serve } from "@hono/node-server"
 import { serveStatic } from "@hono/node-server/serve-static"
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID, scryptSync } from "node:crypto"
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -38,7 +38,7 @@ import {
 } from "@t-tax/mcp"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const DATA_DIR = process.env.TTAX_DATA_DIR || join(process.cwd(), "data")
+const DATA_DIR = process.env.TTAX_USER_DATA_DIR || process.env.TTAX_DATA_DIR || join(process.cwd(), "data")
 const PORT = Number(process.env.PORT || 7331)
 
 mkdirSync(DATA_DIR, { recursive: true })
@@ -79,10 +79,44 @@ function decryptStr(stored: string): string {
 }
 
 const app = new Hono()
+const webSessions = new Map<string, number>()
+const webToken = process.env.TTAX_WEB_TOKEN || ""
+function authorized(request: Request): boolean {
+  if (!webToken) return true
+  const supplied = request.headers.get("authorization")?.replace(/^Bearer /i, "") || ""
+  const a = Buffer.from(webToken)
+  const b = Buffer.from(supplied)
+  if (a.length === b.length && timingSafeEqual(a, b)) return true
+  const sid = request.headers.get("cookie")?.match(/(?:^|;\s*)ttax_session=([a-f0-9]+)/)?.[1]
+  const expiry = sid ? webSessions.get(sid) : undefined
+  return Boolean(expiry && expiry > Date.now())
+}
+app.get("/api/auth", (c) => c.json({ required: Boolean(webToken), authenticated: authorized(c.req.raw) }))
+app.post("/api/auth", (c) => {
+  if (!authorized(c.req.raw)) return c.json({ error: "Token truy cập không hợp lệ." }, 401)
+  for (const [id, expires] of webSessions) if (expires <= Date.now()) webSessions.delete(id)
+  const sid = randomBytes(32).toString("hex")
+  webSessions.set(sid, Date.now() + 12 * 60 * 60 * 1000)
+  c.header("Set-Cookie", `ttax_session=${sid}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=43200${new URL(c.req.url).protocol === "https:" ? "; Secure" : ""}`)
+  return c.json({ ok: true })
+})
+app.use("/api/*", async (c, next) => {
+  if (c.req.path === "/api/health") return next()
+  if (!authorized(c.req.raw)) return c.json({ error: "Unauthorized — TTAX_WEB_TOKEN required" }, 401)
+  const origin = c.req.header("Origin")
+  if (origin && origin !== new URL(c.req.url).origin) return c.json({ error: "Forbidden origin" }, 403)
+  return next()
+})
+const savedProviders = (wsId: string): LLMProviderConfig[] => {
+  const data = service.getAppData<{ providers?: LLMProviderConfig[] }>(wsId, "llm_providers")
+  return (data.providers ?? []).map((p) => ({ ...p, apiKey: decryptStr(p.apiKey) }))
+}
+let batchAbort: AbortController | null = null
+const documentExtractions = new Map<string, AbortController>()
 
 let webMcpRequestCount = 0
 const webMcpRecentLogs: Array<{ ts: string; method: string; tool?: string; ok: boolean; durationMs: number; error?: string }> = []
-const webMcpToken = process.env.TTAX_MCP_TOKEN || ""
+const webMcpToken = process.env.TTAX_MCP_TOKEN || webToken
 const webMcpHandler = createTTaxWebMcpHandler(service, {
   bearerToken: webMcpToken || undefined,
   allowRemoteHost: process.env.TTAX_MCP_ALLOW_REMOTE === "1",
@@ -102,6 +136,9 @@ app.post("/api/rpc", async (c) => {
     const body = (await c.req.json()) as { method: string; args?: unknown[] }
     const args = body.args ?? []
     switch (body.method) {
+      case "setActiveWorkspace":
+        if (!service.listWorkspaces().some((ws) => ws.id === args[0])) return c.text("Workspace not found", 404)
+        return c.json({ ok: true })
       case "listWorkspaces":
         return c.json(service.listWorkspaces())
       case "createWorkspace":
@@ -114,19 +151,27 @@ app.post("/api/rpc", async (c) => {
         return c.json(service.setSetting(args[0] as string, args[1] as string, args[2] as string))
       case "getLLMProviders": {
         const data = service.getAppData<{ providers?: LLMProviderConfig[] }>(args[0] as string, "llm_providers")
-        return c.json((data.providers ?? []).map((p) => ({ ...p, apiKey: decryptStr(p.apiKey) })))
+        return c.json((data.providers ?? []).map((p) => ({ ...p, apiKey: p.apiKey ? "••••••••" : "" })))
       }
       case "saveLLMProviders": {
-        const list = (args[1] as LLMProviderConfig[]).map((p) => ({ ...p, apiKey: encryptStr(p.apiKey) }))
+        const saved = savedProviders(args[0] as string)
+        const list = (args[1] as LLMProviderConfig[]).map((p) => ({ ...p, apiKey: encryptStr(p.apiKey === "••••••••" ? saved.find((s) => s.provider === p.provider)?.apiKey ?? "" : p.apiKey) }))
         service.saveAppData(args[0] as string, "llm_providers", { providers: list })
         return c.json({ ok: true })
       }
-      case "testLLMProvider":
-        return c.json(await testProviderVisionSupport(args[0] as LLMProviderConfig))
+      case "testLLMProvider": {
+        const cfg = args[0] as LLMProviderConfig
+        const saved = cfg.apiKey === "••••••••" ? savedProviders(args[1] as string).find((p) => p.provider === cfg.provider) : undefined
+        if (saved && cfg.baseUrl !== saved.baseUrl) return c.text("Lưu địa chỉ provider mới trước khi kiểm thử khóa đã lưu.", 400)
+        return c.json(await testProviderVisionSupport({ ...cfg, apiKey: cfg.apiKey === "••••••••" ? saved?.apiKey ?? "" : cfg.apiKey }))
+      }
       case "discoverOllamaModels":
         return c.json(await discoverLocalOllamaModels(args[0] as string | undefined))
-      case "discoverMuse2Api":
-        return c.json(await discoverMuse2Api(args[0] as string | undefined, args[1] as string | undefined))
+      case "discoverMuse2Api": {
+        const saved = args[1] === "••••••••" ? savedProviders(args[2] as string).find((p) => p.provider === "muse2api") : undefined
+        if (saved && args[0] !== saved.baseUrl) throw new Error("Lưu địa chỉ provider mới trước khi khám phá bằng khóa đã lưu.")
+        return c.json(await discoverMuse2Api(args[0] as string | undefined, args[1] === "••••••••" ? saved?.apiKey : args[1] as string | undefined))
+      }
       case "listCategories":
         return c.json(service.listCategories(args[0] as string))
       case "upsertCategory":
@@ -167,6 +212,17 @@ app.post("/api/rpc", async (c) => {
         return c.json(service.readFilePreviewData(args[0] as string, args[1] as string))
       case "renderXmlHtmlPreview":
         return c.json(await service.renderXmlHtmlPreview(args[0] as string, args[1] as string))
+      case "cancelDocumentExtraction":
+        documentExtractions.get(String(args[0]))?.abort()
+        return c.json({ ok: true })
+      case "extractDocumentText": {
+        if (documentExtractions.size >= 4) throw new Error("Đang trích xuất nhiều tài liệu; hãy đợi hoặc hủy tác vụ cũ.")
+        const id = String(args[3] || randomUUID())
+        if (documentExtractions.has(id)) throw new Error("Yêu cầu trích xuất bị trùng.")
+        const controller = new AbortController()
+        documentExtractions.set(id, controller)
+        try { return c.json(await service.extractDocumentText(args[0] as string, args[1] as string, savedProviders(args[0] as string), args[2] as never, controller.signal)) } finally { documentExtractions.delete(id) }
+      }
       case "analyzeFile": {
         const data = service.getAppData<{ providers?: LLMProviderConfig[] }>(args[0] as string, "llm_providers")
         const providers = (data.providers ?? []).map((p) => ({ ...p, apiKey: decryptStr(p.apiKey) }))
@@ -183,9 +239,17 @@ app.post("/api/rpc", async (c) => {
         const data = service.getAppData<{ providers?: LLMProviderConfig[] }>(wsId, "llm_providers")
         const providers = (data.providers ?? []).map((p) => ({ ...p, apiKey: decryptStr(p.apiKey) }))
         const opts = args[2] as { preferredProvider?: LLMProviderType } | undefined
-        return c.json(await service.analyzeFilesBatch(wsId, args[1] as string[], providers, undefined, undefined, opts))
+        if (batchAbort) return c.text("Một lô AI khác đang chạy; hãy hủy trước khi chạy lô mới.", 409)
+        const controller = new AbortController()
+        batchAbort = controller
+        try {
+          return c.json(await service.analyzeFilesBatch(wsId, args[1] as string[], providers, undefined, () => controller.signal.aborted, { ...opts, signal: controller.signal }))
+        } finally {
+          if (batchAbort === controller) batchAbort = null
+        }
       }
       case "cancelBatchAnalyze":
+        batchAbort?.abort()
         return c.json({ ok: true })
       case "batchApproveCleanXml":
         return c.json(await service.batchApproveCleanXml(args[0] as string, args[1] as string[]))
@@ -195,8 +259,11 @@ app.post("/api/rpc", async (c) => {
         return c.json(await service.splitFileItemsToTransactions(args[0] as string, args[1] as string, args[2] as LineItemDTO[], args[3] as never))
       case "deleteFile":
         return c.json(service.deleteFile(args[0] as string, args[1] as string, args[2] as never))
+      case "ingestFilePaths":
       case "revealFileInFolder":
-        return c.json(false)
+      case "savePdfFromHtml":
+      case "saveBatchPdfsFromHtml":
+        return c.text("Chức năng này cần T-Tax Desktop. Tải tệp lên từ trình duyệt hoặc dùng Desktop để in PDF.", 422)
       case "batchProcessXml": {
         const raw = args[1] as Array<{ filename: string; mimetype?: string; base64: string }>
         return c.json(
@@ -289,9 +356,14 @@ app.post("/api/rpc", async (c) => {
         return c.json({ ok: true })
       case "quickPostBankStatement":
         return c.json(await service.quickPostBankStatement(args[0] as string, args[1] as string, args[2] as never))
-      case "getAppData":
-        return c.json(service.getAppData(args[0] as string, args[1] as string))
+      case "getAppData": {
+        if (["llm_providers", "mcp_host"].includes(String(args[1]))) return c.text("Use the dedicated settings API for secrets.", 403)
+        const data = service.getAppData<Record<string, unknown>>(args[0] as string, args[1] as string)
+        if (args[1] === "email" && Array.isArray(data.servers)) return c.json({ ...data, servers: data.servers.map((s) => ({ ...s, encryptedPassword: undefined, password: undefined })) })
+        return c.json(data)
+      }
       case "saveAppData":
+        if (["llm_providers", "mcp_host", "email"].includes(String(args[1]))) return c.text("Use the dedicated settings API for secrets.", 403)
         return c.json(service.saveAppData(args[0] as string, args[1] as string, args[2]))
       case "saveEmailServer": {
         const wsId = args[0] as string
@@ -322,7 +394,8 @@ app.post("/api/rpc", async (c) => {
           status: "idle",
           isActive: true
         })
-        return c.json(service.saveAppData(wsId, "email", { servers }))
+        service.saveAppData(wsId, "email", { servers })
+        return c.json({ servers: servers.map((s) => ({ ...s, encryptedPassword: undefined, password: undefined })) })
       }
       case "syncEmailNow":
         return c.json(await service.syncEmailNow(args[0] as string, args[1] as string, decryptStr))
@@ -344,6 +417,14 @@ app.post("/api/rpc", async (c) => {
         }
         return c.json({ imported })
       }
+      case "exportReport":
+      case "exportAccountLedgerExcel":
+      case "exportHkdBookExcel":
+      case "exportArApAgingExcel":
+      case "exportBatchXmlExcel":
+      case "exportBackupZip":
+      case "restoreBackupZip":
+        return c.json({ error: "Use binary download/upload endpoints", endpoint: body.method.includes("Backup") ? "/api/backup/export or /api/backup/restore" : body.method === "exportReport" ? "/api/export" : "/api/export-custom" }, 422)
       case "previewTabularImport":
         return c.json(await service.previewTabularImport(args[0] as string, Buffer.from(args[1] as string, "base64")))
       case "commitTabularImport":
@@ -410,16 +491,17 @@ app.post("/api/rpc", async (c) => {
           prompts: TTAX_MCP_PROMPTS_CATALOG,
           stdioCliHint: `TTAX_DATA_DIR="${DATA_DIR}" npx t-tax-mcp`
         })
-      case "getMcpHostStatus":
       case "startMcpHost":
       case "stopMcpHost":
       case "rotateMcpToken":
+        return c.text("MCP Web được quản lý bằng cấu hình máy chủ TTAX_MCP_TOKEN; khởi động lại máy chủ để thay đổi.", 422)
+      case "getMcpHostStatus":
         return c.json({
           running: true,
           host: "127.0.0.1",
           port: PORT,
           url: `http://127.0.0.1:${PORT}/mcp`,
-          bearerToken: webMcpToken,
+          bearerToken: process.env.TTAX_MCP_TOKEN ? webMcpToken : "",
           requestCount: webMcpRequestCount,
           recentLogs: webMcpRecentLogs
         })
@@ -475,7 +557,9 @@ app.get("/api/files/:workspaceId/:fileId/raw", async (c) => {
       headers: {
         "Content-Type": info.mimetype,
         "Content-Disposition": `${isDownload ? "attachment" : "inline"}; filename="${encodeURIComponent(info.filename)}"`,
-        "Cache-Control": "private, max-age=300"
+        "Cache-Control": "private, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+          ...(/(?:html|xml|svg)/i.test(info.mimetype) ? { "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" } : {})
       }
     })
   } catch {

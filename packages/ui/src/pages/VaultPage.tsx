@@ -1,3 +1,4 @@
+import { isolatePreviewHtml } from "../utils/preview-security.js"
 import React, { useEffect, useState, useCallback, useMemo, useRef } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import {
@@ -354,9 +355,9 @@ export function VaultPage({ workspace, onOpenTransaction, onRefreshCounts, onToa
 
               <div className="flex-1 min-h-0 overflow-auto p-3">
                 {previewData.xmlHtml ? (
-                  <iframe
+                  <iframe sandbox="" referrerPolicy="no-referrer"
                     title="Vault XML Preview"
-                    srcDoc={previewData.xmlHtml}
+                    srcDoc={isolatePreviewHtml(previewData.xmlHtml)}
                     className="w-full h-full min-h-[540px] rounded-[10px] bg-white border border-[var(--line)]"
                   />
                 ) : previewData.rawUrl || previewData.base64 ? (

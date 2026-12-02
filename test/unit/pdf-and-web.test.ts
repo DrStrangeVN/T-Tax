@@ -53,6 +53,8 @@ describe("PDF Renderer (Zero Ghostscript), Tabular Import & Web Hono API", () =>
 
   it("serves Hono Web API routes cleanly", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "ttax-web-"))
+    const previousUserDataDir = process.env.TTAX_USER_DATA_DIR
+    process.env.TTAX_USER_DATA_DIR = tmp
     process.env.TTAX_DATA_DIR = tmp
     process.env.TTAX_NO_LISTEN = "1"
     const { app, closeWebServer } = await import("../../apps/web/src/server.js")
@@ -178,7 +180,8 @@ describe("PDF Renderer (Zero Ghostscript), Tabular Import & Web Hono API", () =>
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Accept: "application/json, text/event-stream"
+          Accept: "application/json, text/event-stream",
+          Host: "localhost"
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -196,6 +199,8 @@ describe("PDF Renderer (Zero Ghostscript), Tabular Import & Web Hono API", () =>
       expect(mcpBody).toContain("t-tax-mcp-server")
     } finally {
       closeWebServer()
+      if (previousUserDataDir === undefined) delete process.env.TTAX_USER_DATA_DIR
+      else process.env.TTAX_USER_DATA_DIR = previousUserDataDir
       rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
   })

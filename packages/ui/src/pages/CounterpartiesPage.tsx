@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useCallback } from "react"
+import React, { useEffect, useState, useCallback, useRef } from "react"
+import { useVirtualizer } from "@tanstack/react-virtual"
 import { RefreshCw, ShieldAlert, ShieldCheck, Search } from "lucide-react"
 import type { WorkspaceDTO } from "@t-tax/core"
 import { useTransport } from "../transport/client.js"
@@ -94,6 +95,12 @@ export function CounterpartiesPage({ workspace, initialSearch, onToast }: Counte
       c.taxCode.includes(search)
   )
 
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const virtualizer = useVirtualizer({ count: filtered.length, getScrollElement: () => scrollRef.current, getItemKey: (index) => filtered[index]!.id, estimateSize: () => 62, overscan: 10 })
+  const virtualRows = virtualizer.getVirtualItems()
+  const topPadding = virtualRows[0]?.start ?? 0
+  const bottomPadding = virtualRows.length ? virtualizer.getTotalSize() - virtualRows[virtualRows.length - 1]!.end : 0
+
   return (
     <div className="p-5 sm:p-6 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -135,9 +142,9 @@ export function CounterpartiesPage({ workspace, initialSearch, onToast }: Counte
         </form>
       </div>
 
-      <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] overflow-x-auto">
+      <div ref={scrollRef} className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] overflow-auto max-h-[70dvh]">
         <table className="w-full text-left border-collapse text-[12px]">
-          <thead className="bg-[var(--raised)] text-[10.5px] uppercase text-[var(--muted)] border-b border-[var(--line)]">
+          <thead className="sticky top-0 z-10 bg-[var(--raised)] text-[10.5px] uppercase text-[var(--muted)] border-b border-[var(--line)]">
             <tr>
               <th className="py-2.5 px-2.5 whitespace-nowrap">Mã số thuế</th>
               <th className="py-2.5 px-2.5">Tên doanh nghiệp / Đối tác</th>
@@ -149,6 +156,7 @@ export function CounterpartiesPage({ workspace, initialSearch, onToast }: Counte
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--line)]">
+            {topPadding > 0 && <tr aria-hidden="true"><td colSpan={7} style={{ height: topPadding, padding: 0, border: 0 }} /></tr>}
             {filtered.length === 0 ? (
               <tr>
                 <td colSpan={7} className="py-10 text-center text-[var(--dim)]">
@@ -156,8 +164,8 @@ export function CounterpartiesPage({ workspace, initialSearch, onToast }: Counte
                 </td>
               </tr>
             ) : (
-              filtered.map((cp) => (
-                <tr key={cp.id} className="hover:bg-[var(--hover)]">
+              virtualRows.map((virtualRow) => { const cp = filtered[virtualRow.index]!; return (
+                <tr ref={virtualizer.measureElement} data-index={virtualRow.index} key={cp.id} className="hover:bg-[var(--hover)]">
                   <td className="py-2.5 px-2.5 font-mono text-[12px] tnum font-semibold whitespace-nowrap">{cp.taxCode}</td>
                   <td className="py-2.5 px-2.5">
                     <div className="font-medium max-w-[205px] truncate" title={cp.name}>{cp.name}</div>
@@ -220,8 +228,9 @@ export function CounterpartiesPage({ workspace, initialSearch, onToast }: Counte
                     </button>
                   </td>
                 </tr>
-              ))
+              )})
             )}
+            {bottomPadding > 0 && <tr aria-hidden="true"><td colSpan={7} style={{ height: bottomPadding, padding: 0, border: 0 }} /></tr>}
           </tbody>
         </table>
       </div>

@@ -82,14 +82,14 @@ export interface TTaxTransport {
   setSetting: (workspaceId: string, code: string, value: string) => Promise<Record<string, string>>
   getLLMProviders: (workspaceId: string) => Promise<LLMProviderConfig[]>
   saveLLMProviders: (workspaceId: string, providers: LLMProviderConfig[]) => Promise<void>
-  testLLMProvider: (config: LLMProviderConfig) => Promise<{ success: boolean; supportsVision: boolean; message: string }>
+  testLLMProvider: (config: LLMProviderConfig, workspaceId?: string) => Promise<{ success: boolean; supportsVision: boolean; message: string }>
   discoverOllamaModels?: (baseUrl?: string) => Promise<{
     reachable: boolean
     baseUrl: string
     models: Array<{ name: string; isVision: boolean; sizeBytes: number; family?: string }>
     bestVisionModel?: string
   }>
-  discoverMuse2Api?: (baseUrl?: string, apiKey?: string) => Promise<Muse2ApiDiscoveryResult>
+  discoverMuse2Api?: (baseUrl?: string, apiKey?: string, workspaceId?: string) => Promise<Muse2ApiDiscoveryResult>
 
   // Metadata
   listCategories: (workspaceId: string) => Promise<Array<Record<string, unknown>>>
@@ -106,6 +106,8 @@ export interface TTaxTransport {
   listLegalRules: () => Promise<Array<Record<string, unknown>>>
 
   // Files & AI Unsorted
+  extractDocumentText: (workspaceId: string, fileId: string, options?: { format?: "text" | "markdown" }, requestId?: string) => Promise<{text: string; markdown: string; source: string; filename: string}>
+  cancelDocumentExtraction?: (requestId: string) => Promise<void>
   ingestFiles: (
     workspaceId: string,
     files: IngestFilePayload[],
@@ -400,9 +402,11 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     const res = await fetch(`${baseUrl}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
       body: JSON.stringify(body ?? {})
     })
     if (!res.ok) {
+      if (res.status === 401) window.dispatchEvent(new Event("ttax:auth-required"))
       const errText = await res.text()
       throw new Error(errText || `HTTP ${res.status}`)
     }
@@ -413,9 +417,13 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     const res = await fetch(`${baseUrl}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
       body: JSON.stringify(body)
     })
-    if (!res.ok) throw new Error(await res.text())
+    if (!res.ok) {
+      if (res.status === 401) window.dispatchEvent(new Event("ttax:auth-required"))
+      throw new Error(await res.text())
+    }
     const blob = await res.blob()
     const disp = res.headers.get("Content-Disposition") || ""
     const match = disp.match(/filename="?([^"]+)"?/)
@@ -424,8 +432,10 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     const a = document.createElement("a")
     a.href = url
     a.download = filename
+    document.body.appendChild(a)
     a.click()
-    URL.revokeObjectURL(url)
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
     return { savedPath: filename }
   }
 
@@ -433,15 +443,16 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     platform: "web",
     isDesktop: false,
     listWorkspaces: () => post("/rpc", { method: "listWorkspaces" }),
+    setActiveWorkspace: async (wsId) => { await post("/rpc", { method: "setActiveWorkspace", args: [wsId] }) },
     createWorkspace: (input) => post("/rpc", { method: "createWorkspace", args: [input] }),
     updateWorkspace: (wsId, patch) => post("/rpc", { method: "updateWorkspace", args: [wsId, patch] }),
     getSettings: (wsId) => post("/rpc", { method: "getSettings", args: [wsId] }),
     setSetting: (wsId, code, value) => post("/rpc", { method: "setSetting", args: [wsId, code, value] }),
     getLLMProviders: (wsId) => post("/rpc", { method: "getLLMProviders", args: [wsId] }),
     saveLLMProviders: (wsId, providers) => post("/rpc", { method: "saveLLMProviders", args: [wsId, providers] }),
-    testLLMProvider: (config) => post("/rpc", { method: "testLLMProvider", args: [config] }),
+    testLLMProvider: (config, wsId) => post("/rpc", { method: "testLLMProvider", args: [config, wsId] }),
     discoverOllamaModels: (baseUrl) => post("/rpc", { method: "discoverOllamaModels", args: [baseUrl] }),
-    discoverMuse2Api: (baseUrl, apiKey) => post("/rpc", { method: "discoverMuse2Api", args: [baseUrl, apiKey] }),
+    discoverMuse2Api: (baseUrl, apiKey, wsId) => post("/rpc", { method: "discoverMuse2Api", args: [baseUrl, apiKey, wsId] }),
     listCategories: (wsId) => post("/rpc", { method: "listCategories", args: [wsId] }),
     upsertCategory: (wsId, d) => post("/rpc", { method: "upsertCategory", args: [wsId, d] }),
     deleteCategory: (wsId, id) => post("/rpc", { method: "deleteCategory", args: [wsId, id] }),
@@ -458,6 +469,8 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     listFiles: (wsId, unreviewedOnly) => post("/rpc", { method: "listFiles", args: [wsId, unreviewedOnly] }),
     readFilePreview: (wsId, fileId) => post("/rpc", { method: "readFilePreview", args: [wsId, fileId] }),
     renderXmlHtmlPreview: (wsId, fileId) => post("/rpc", { method: "renderXmlHtmlPreview", args: [wsId, fileId] }),
+    extractDocumentText: (wsId, fileId, opts, requestId) => post("/rpc", { method: "extractDocumentText", args: [wsId, fileId, opts, requestId] }),
+    cancelDocumentExtraction: async (requestId) => { await post("/rpc", { method: "cancelDocumentExtraction", args: [requestId] }) },
     analyzeFile: (wsId, fileId, opts) => post("/rpc", { method: "analyzeFile", args: [wsId, fileId, opts] }),
     adviseOnFile: (wsId, fileId, question) => post("/rpc", { method: "adviseOnFile", args: [wsId, fileId, question] }),
     analyzeFilesBatch: (wsId, fileIds, opts) => post("/rpc", { method: "analyzeFilesBatch", args: [wsId, fileIds, opts] }),
@@ -477,34 +490,8 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     exportBatchXmlExcel: (items) =>
       downloadFile("/export-custom", { type: "batch_xml", items }, "ket_qua_quet_xml.xlsx"),
     renderParsedXmlHtml: (parsed, sig) => post("/rpc", { method: "renderParsedXmlHtml", args: [parsed, sig] }),
-    savePdfFromHtml: async (filename, html) => {
-      const w = window.open("", "_blank")
-      if (w) {
-        w.document.write(html)
-        w.document.close()
-        w.print()
-      }
-      return { savedPath: filename }
-    },
-    saveBatchPdfsFromHtml: async (items) => {
-      if (!items.length) return { count: 0, canceled: true }
-      const combinedBodies = items
-        .map((it) => {
-          const match = it.html.match(/<body[^>]*>([\s\S]*?)<\/body>/i)
-          return `<div class="t-print-page">${match ? match[1] : it.html}</div>`
-        })
-        .join("")
-      const styleMatch = items[0]?.html.match(/<style[^>]*>([\s\S]*?)<\/style>/i)
-      const w = window.open("", "_blank")
-      if (w) {
-        w.document.write(
-          `<!DOCTYPE html><html lang="vi"><head><meta charset="UTF-8"><style>${styleMatch?.[1] ?? ""}\n.t-print-page{page-break-after:always;margin-bottom:24px}.t-print-page:last-child{page-break-after:auto}</style></head><body>${combinedBodies}</body></html>`
-        )
-        w.document.close()
-        w.print()
-      }
-      return { folderPath: "Trình duyệt In PDF", count: items.length }
-    },
+    savePdfFromHtml: async () => { throw new Error("Xuất PDF bằng trình in yêu cầu T-Tax Desktop.") },
+    saveBatchPdfsFromHtml: async () => { throw new Error("Xuất PDF hàng loạt yêu cầu T-Tax Desktop.") },
     listTransactions: (wsId, filters) => post("/rpc", { method: "listTransactions", args: [wsId, filters] }),
     getTransactionDetail: (wsId, id) => post("/rpc", { method: "getTransactionDetail", args: [wsId, id] }),
     createTransaction: (wsId, input) => post("/rpc", { method: "createTransaction", args: [wsId, input] }),

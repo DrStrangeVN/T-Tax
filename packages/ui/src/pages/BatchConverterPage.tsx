@@ -1,8 +1,10 @@
+import { isolatePreviewHtml } from "../utils/preview-security.js"
 import React, { useEffect, useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { Upload, FileCheck2, AlertTriangle, FileDown, Database, Eye, X, Search, FileSpreadsheet } from "lucide-react"
 import type { UiPreferences, WorkspaceDTO } from "@t-tax/core"
 import { useTransport, fileToPayload, type BatchXmlResultItem } from "../transport/client.js"
+import { DocumentTextExtractor } from "../components/DocumentTextExtractor.js"
 import { formatDateVi, formatMoney } from "../utils/format.js"
 
 interface BatchConverterProps {
@@ -245,7 +247,8 @@ export function BatchConverterPage({ workspace, onRefreshCounts, onToast }: Batc
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            disabled={!previewHtml}
+            disabled={!previewHtml || !transport.isDesktop}
+            title={transport.isDesktop ? "Lưu PDF" : "Xuất PDF cần T-Tax Desktop"}
             onClick={() =>
               previewHtml &&
               transport.savePdfFromHtml(`${previewItem.parsed?.symbol}_${previewItem.parsed?.invoiceNumber}.pdf`, previewHtml)
@@ -267,9 +270,9 @@ export function BatchConverterPage({ workspace, onRefreshCounts, onToast }: Batc
       <div ref={viewerBoxRef} className="flex-1 min-h-0 overflow-auto p-3">
         {previewHtml ? (
           <div style={{ width: `${Math.round(840 * previewScale)}px`, height: `${Math.round(760 * previewScale)}px` }} className="mx-auto">
-            <iframe
+            <iframe sandbox="" referrerPolicy="no-referrer"
               title="iTaxViewer Preview"
-              srcDoc={previewHtml}
+              srcDoc={isolatePreviewHtml(previewHtml)}
               style={{
                 width: "840px",
                 height: "760px",
@@ -288,6 +291,7 @@ export function BatchConverterPage({ workspace, onRefreshCounts, onToast }: Batc
 
   return (
     <div className="h-full flex flex-col">
+      <DocumentTextExtractor workspaceId={workspace.id} onToast={onToast} />
       <div className="px-4 py-2.5 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2 bg-[var(--sheet-bg)] shrink-0">
         <div className="flex flex-wrap items-center gap-2">
           <label className="pb cursor-pointer">
@@ -315,7 +319,8 @@ export function BatchConverterPage({ workspace, onRefreshCounts, onToast }: Batc
           </button>
           <button
             type="button"
-            disabled={!results.some((r) => Boolean(r.parsed)) || busy}
+            disabled={!results.some((r) => Boolean(r.parsed)) || busy || !transport.isDesktop}
+            title={transport.isDesktop ? "Xuất PDF" : "Xuất PDF hàng loạt cần T-Tax Desktop"}
             onClick={handleExportBatchPdf}
             className="gb"
           >

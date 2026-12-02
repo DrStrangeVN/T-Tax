@@ -44,7 +44,7 @@ async function renderHtmlListToPdfBuffers(htmlList: string[]): Promise<Buffer[]>
     show: false,
     width: 794,
     height: 1123,
-    webPreferences: { offscreen: true, sandbox: true }
+    webPreferences: { offscreen: true, sandbox: true, javascript: false, webSecurity: true }
   })
   const tmpDir = mkdtempSync(join(tmpdir(), "ttax-pdf-"))
   try {
@@ -73,6 +73,8 @@ async function renderHtmlToPdfBuffer(html: string): Promise<Buffer> {
 }
 
 let batchCancelled = false
+let batchAbort: AbortController | null = null
+const documentExtractions = new Map<string, AbortController>()
 
 export function registerIpcHandlers(params: {
   service: TTaxService
@@ -137,23 +139,31 @@ export function registerIpcHandlers(params: {
       case "setSetting":
         return service.setSetting(args[0] as string, args[1] as string, args[2] as string)
       case "getLLMProviders":
-        return getDecryptedProviders(args[0] as string)
+        return getDecryptedProviders(args[0] as string).map((p) => ({ ...p, apiKey: p.apiKey ? "••••••••" : "" }))
       case "saveLLMProviders": {
         const wsId = args[0] as string
         const list = args[1] as LLMProviderConfig[]
+        const saved = getDecryptedProviders(wsId)
         const encrypted = list.map((p) => ({
           ...p,
-          apiKey: p.apiKey ? secrets.encrypt(p.apiKey) : ""
+          apiKey: p.apiKey === "••••••••" ? secrets.encrypt(saved.find((s) => s.provider === p.provider)?.apiKey ?? "") : secrets.encrypt(p.apiKey)
         }))
         service.saveAppData(wsId, "llm_providers", { providers: encrypted })
         return
       }
-      case "testLLMProvider":
-        return testProviderVisionSupport(args[0] as LLMProviderConfig)
+      case "testLLMProvider": {
+        const cfg = args[0] as LLMProviderConfig
+        const saved = cfg.apiKey === "••••••••" ? getDecryptedProviders(args[1] as string).find((p) => p.provider === cfg.provider) : undefined
+        if (saved && (cfg.baseUrl !== saved.baseUrl || cfg.provider !== saved.provider)) throw new Error("Lưu địa chỉ provider mới trước khi kiểm thử khóa đã lưu.")
+        return testProviderVisionSupport({ ...cfg, apiKey: cfg.apiKey === "••••••••" ? saved?.apiKey ?? "" : cfg.apiKey })
+      }
       case "discoverOllamaModels":
         return discoverLocalOllamaModels(args[0] as string | undefined)
-      case "discoverMuse2Api":
-        return discoverMuse2Api(args[0] as string | undefined, args[1] as string | undefined)
+      case "discoverMuse2Api": {
+        const saved = args[1] === "••••••••" ? getDecryptedProviders(args[2] as string).find((p) => p.provider === "muse2api") : undefined
+        if (saved && args[0] !== saved.baseUrl) throw new Error("Lưu địa chỉ provider mới trước khi khám phá bằng khóa đã lưu.")
+        return discoverMuse2Api(args[0] as string | undefined, args[1] === "••••••••" ? saved?.apiKey : args[1] as string | undefined)
+      }
 
       case "listCategories":
         return service.listCategories(args[0] as string)
@@ -207,6 +217,17 @@ export function registerIpcHandlers(params: {
         return service.readFilePreviewData(args[0] as string, args[1] as string)
       case "renderXmlHtmlPreview":
         return service.renderXmlHtmlPreview(args[0] as string, args[1] as string)
+      case "cancelDocumentExtraction":
+        documentExtractions.get(String(args[0]))?.abort()
+        return { ok: true }
+      case "extractDocumentText": {
+        if (documentExtractions.size >= 4) throw new Error("Đang trích xuất nhiều tài liệu; hãy đợi hoặc hủy tác vụ cũ.")
+        const id = String(args[3] || randomUUID())
+        if (documentExtractions.has(id)) throw new Error("Yêu cầu trích xuất bị trùng.")
+        const controller = new AbortController()
+        documentExtractions.set(id, controller)
+        try { return await service.extractDocumentText(args[0] as string, args[1] as string, getDecryptedProviders(args[0] as string), args[2] as never, controller.signal) } finally { documentExtractions.delete(id) }
+      }
       case "analyzeFile": {
         const wsId = args[0] as string
         const fileId = args[1] as string
@@ -226,8 +247,11 @@ export function registerIpcHandlers(params: {
         const fileIds = args[1] as string[]
         const opts = args[2] as { preferredProvider?: LLMProviderType } | undefined
         const providers = getDecryptedProviders(wsId)
+        if (batchAbort) throw new Error("Một lô AI khác đang chạy; hãy hủy trước khi chạy lô mới.")
         batchCancelled = false
-        return service.analyzeFilesBatch(
+        const controller = new AbortController()
+        batchAbort = controller
+        try { return await service.analyzeFilesBatch(
           wsId,
           fileIds,
           providers,
@@ -238,11 +262,12 @@ export function registerIpcHandlers(params: {
             }
           },
           () => batchCancelled,
-          opts
-        )
+          { ...opts, signal: controller.signal }
+        ) } finally { if (batchAbort === controller) batchAbort = null }
       }
       case "cancelBatchAnalyze": {
         batchCancelled = true
+        batchAbort?.abort()
         return { ok: true }
       }
       case "batchApproveCleanXml": {
@@ -438,9 +463,14 @@ export function registerIpcHandlers(params: {
         return tx
       }
 
-      case "getAppData":
-        return service.getAppData(args[0] as string, args[1] as string)
+      case "getAppData": {
+        if (["llm_providers", "mcp_host"].includes(String(args[1]))) throw new Error("Use the dedicated settings API for secrets.")
+        const data = service.getAppData<Record<string, unknown>>(args[0] as string, args[1] as string)
+        if (args[1] === "email" && Array.isArray(data.servers)) return { ...data, servers: data.servers.map((s) => ({ ...s, encryptedPassword: undefined, password: undefined })) }
+        return data
+      }
       case "saveAppData":
+        if (["llm_providers", "mcp_host", "email"].includes(String(args[1]))) throw new Error("Use the dedicated settings API for secrets.")
         return service.saveAppData(args[0] as string, args[1] as string, args[2])
       case "saveEmailServer": {
         const wsId = args[0] as string
@@ -471,7 +501,8 @@ export function registerIpcHandlers(params: {
           status: "idle",
           isActive: true
         })
-        return service.saveAppData(wsId, "email", { servers })
+        service.saveAppData(wsId, "email", { servers })
+        return { servers: servers.map((s) => ({ ...s, encryptedPassword: undefined, password: undefined })) }
       }
       case "syncEmailNow": {
         const res = await service.syncEmailNow(args[0] as string, args[1] as string, (enc) => secrets.decrypt(enc))
@@ -696,12 +727,7 @@ export function registerIpcHandlers(params: {
       case "rotateMcpToken": {
         const token = mcpHost.rotateToken()
         const ws = service.ensureWorkspace()
-        service.saveAppData(ws.id, "mcp_host", { bearerToken: token })
-        if (mcpHost.getStatus().running) {
-          const port = mcpHost.getStatus().port
-          await mcpHost.stop()
-          return mcpHost.start(port)
-        }
+        service.saveAppData(ws.id, "mcp_host", { bearerToken: secrets.encrypt(token) })
         return mcpHost.getStatus()
       }
       case "invokeBuiltInMcpTool":

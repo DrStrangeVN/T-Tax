@@ -71,6 +71,7 @@ export function SettingsPage({
 
   const [providers, setProviders] = useState<LLMProviderConfig[]>([])
   const [settingsMap, setSettingsMap] = useState<Record<string, string>>({})
+  const [thresholdOverride, setThresholdOverride] = useState("")
   const [categories, setCategories] = useState<Array<Record<string, unknown>>>([])
   const [projects, setProjects] = useState<Array<Record<string, unknown>>>([])
   const [fields, setFields] = useState<Array<Record<string, unknown>>>([])
@@ -120,6 +121,7 @@ export function SettingsPage({
       transport.proposeSmartRules(workspace.id)
     ])
     setSettingsMap(s)
+    setThresholdOverride(s.tax_non_cash_threshold_override_enabled === "true" ? s.tax_non_cash_threshold_vnd ?? "" : "")
     setProviders(mergeMissingProviderPresets(p))
     setCategories(cats)
     setProjects(projs)
@@ -169,13 +171,14 @@ export function SettingsPage({
     await transport.saveLLMProviders(workspace.id, providers)
     await transport.setSetting(workspace.id, "prompt_analyse_new_file", settingsMap.prompt_analyse_new_file ?? "")
     await transport.setSetting(workspace.id, "llm_attachment_format", settingsMap.llm_attachment_format ?? "webp")
-    onToast("Đã lưu khóa API AI (mã hóa Keychain/DPAPI) và Prompt.", "ok")
+    setProviders(mergeMissingProviderPresets(await transport.getLLMProviders(workspace.id)))
+    onToast("Đã lưu khóa API AI được mã hóa và Prompt.", "ok")
   }
 
   const testVision = async (cfg: LLMProviderConfig) => {
     setTestingProvider(cfg.provider)
     try {
-      const res = await transport.testLLMProvider(cfg)
+      const res = await transport.testLLMProvider(cfg, workspace.id)
       onToast(res.message, res.success ? "ok" : "warn")
     } finally {
       setTestingProvider(null)
@@ -366,6 +369,17 @@ export function SettingsPage({
                   />
                 </div>
               </div>
+              <div className="sm:col-span-2 rounded-[10px] border border-[var(--line)] p-3 space-y-2">
+                <div className="font-semibold text-[12px]">Ngưỡng thanh toán không dùng tiền mặt</div>
+                <p className="text-[11.5px] text-[var(--muted)]">Tự động theo ngày chứng từ: 20.000.000 đ trước 01/07/2025; 5.000.000 đ từ 01/07/2025. Căn cứ Luật Thuế GTGT 48/2024/QH15 và NĐ 181/2025/NĐ-CP.</p>
+                <div className="flex flex-wrap gap-2 items-center"><input type="number" min="1" step="1" aria-label="Ngưỡng thanh toán tùy chỉnh" placeholder="Để trống: tự động theo ngày" value={thresholdOverride} onChange={(event) => setThresholdOverride(event.target.value)} className="h-8 w-[250px] px-2 rounded border border-[var(--line)] bg-[var(--raised)] text-[12px] tnum" />
+                  <button type="button" className="gb" onClick={async () => { try {
+                    if (thresholdOverride.trim() && (!Number.isFinite(Number(thresholdOverride)) || Number(thresholdOverride) <= 0)) throw new Error("Ngưỡng tùy chỉnh phải là số dương.")
+                    await transport.setSetting(workspace.id, "tax_non_cash_threshold_vnd", thresholdOverride.trim())
+                    await transport.setSetting(workspace.id, "tax_non_cash_threshold_override_enabled", thresholdOverride.trim() ? "true" : "false")
+                    onToast(thresholdOverride.trim() ? "Đã bật ngưỡng tùy chỉnh." : "Đã bật ngưỡng tự động theo ngày chứng từ.", "ok")
+                  } catch (error) { onToast(error instanceof Error ? error.message : "Lỗi lưu ngưỡng", "err") } }}>Lưu ngưỡng</button></div>
+              </div>
               <div className="flex justify-end pt-1">
                 <button type="button" onClick={saveWorkspace} className="pb">
                   <CheckCircle2 size={13.5} />
@@ -455,7 +469,7 @@ export function SettingsPage({
                             type="button"
                             onClick={async () => {
                               try {
-                                const res = await transport.discoverMuse2Api!(cfg.baseUrl || undefined, cfg.apiKey || undefined)
+                                const res = await transport.discoverMuse2Api!(cfg.baseUrl || undefined, cfg.apiKey || undefined, workspace.id)
                                 setMuseStatus(res)
                                 if (!res.reachable) {
                                   onToast(res.message, "warn")

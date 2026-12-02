@@ -13,14 +13,18 @@ function safeBearerMatch(expected: string, provided: string): boolean {
   return timingSafeEqual(a, b)
 }
 
-function isAllowedLocalHost(hostHeader: string | null): boolean {
-  if (!hostHeader) return true
-  const host = hostHeader.split(":")[0]?.toLowerCase() ?? ""
-  return host === "127.0.0.1" || host === "localhost" || host === "[::1]"
+export function isAllowedLocalHost(hostHeader: string | null): boolean {
+  if (!hostHeader || !/^(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(hostHeader)) return false
+  try {
+    const url = new URL(`http://${hostHeader}`)
+    return ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname.toLowerCase()) && url.pathname === "/"
+  } catch {
+    return false
+  }
 }
 
 export interface WebMcpHandlerOptions extends TTaxMcpServerOptions {
-  bearerToken?: string
+  bearerToken?: string | (() => string)
   allowRemoteHost?: boolean
 }
 
@@ -32,6 +36,7 @@ export function createTTaxWebMcpHandler(service: TTaxService, opts: WebMcpHandle
   const mcpHandler = createMcpHandler(() => createTTaxMcpServer(service, opts))
 
   const fetch = async (request: Request): Promise<Response> => {
+    if (!request.headers.get("host")) return new Response(JSON.stringify({ error: "Missing host header" }), { status: 403, headers: { "Content-Type": "application/json" } })
     // DNS rebinding protection on localhost bindings
     if (!opts.allowRemoteHost) {
       const hostHeader = request.headers.get("host")
@@ -44,8 +49,10 @@ export function createTTaxWebMcpHandler(service: TTaxService, opts: WebMcpHandle
       const origin = request.headers.get("origin")
       if (origin) {
         try {
-          const originHost = new URL(origin).hostname.toLowerCase()
-          if (originHost !== "127.0.0.1" && originHost !== "localhost" && originHost !== "::1") {
+          const originUrl = new URL(origin)
+          if (!["http:", "https:"].includes(originUrl.protocol) || originUrl.username || originUrl.password || originUrl.pathname !== "/" || originUrl.search || originUrl.hash) throw new Error("Invalid origin")
+          const originHost = originUrl.hostname.toLowerCase()
+          if (originHost !== "127.0.0.1" && originHost !== "localhost" && originHost !== "[::1]") {
             return new Response(JSON.stringify({ error: "Forbidden origin" }), {
               status: 403,
               headers: { "Content-Type": "application/json" }
@@ -61,10 +68,11 @@ export function createTTaxWebMcpHandler(service: TTaxService, opts: WebMcpHandle
     }
 
     // Optional Bearer Token enforcement
-    if (opts.bearerToken) {
+    const expectedToken = typeof opts.bearerToken === "function" ? opts.bearerToken() : opts.bearerToken
+    if (expectedToken) {
       const auth = request.headers.get("authorization") ?? ""
       const token = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : ""
-      if (!token || !safeBearerMatch(opts.bearerToken, token)) {
+      if (!token || !safeBearerMatch(expectedToken, token)) {
         return new Response(JSON.stringify({ error: "Unauthorized — valid Bearer token required" }), {
           status: 401,
           headers: {
@@ -130,7 +138,7 @@ export class TTaxLocalMcpHttpHost {
 
     const webHandler = createTTaxWebMcpHandler(this.service, {
       defaultWorkspaceId: this.defaultWorkspaceId,
-      bearerToken: this.bearerToken,
+      bearerToken: () => this.bearerToken,
       onAuditLog: (entry) => {
         this.requestCount += 1
         this.recentLogs.unshift({
@@ -160,6 +168,8 @@ export class TTaxLocalMcpHttpHost {
       srv.once("error", reject)
       srv.listen(this.port, this.host, () => {
         this.httpServer = srv
+        const address = srv.address()
+        if (address && typeof address !== "string") this.port = address.port
         resolve()
       })
     })
