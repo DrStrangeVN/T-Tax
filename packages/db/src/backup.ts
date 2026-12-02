@@ -1,151 +1,266 @@
+import { createHash, randomUUID } from "node:crypto"
+import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import JSZip from "jszip"
-import { eq } from "drizzle-orm"
+import { and, eq, getTableColumns, inArray, not, sql, type SQL } from "drizzle-orm"
+import type { AnySQLiteTable } from "drizzle-orm/sqlite-core"
 import * as schema from "./schema.js"
-import type { TTaxDb } from "./client.js"
+import { repairWorkspaceAccountCatalog, type TTaxDb } from "./client.js"
 import type { VaultStorage } from "./vault.js"
 
-const BACKUP_FORMAT_VERSION = "t-tax-backup-v1"
+const BACKUP_FORMAT_VERSION = "t-tax-backup-v2"
+const LEGACY_FORMAT_VERSION = "t-tax-backup-v1"
+type Row = Record<string, unknown>
+type TableSpec = { name: string; table: AnySQLiteTable; parent?: { table: AnySQLiteTable; key: string } }
 
-export async function exportWorkspaceBackupZip(
-  db: TTaxDb,
-  vault: VaultStorage,
-  workspaceId: string
-): Promise<Buffer> {
-  const zip = new JSZip()
+// Order follows foreign keys. Shared FX/legal caches do not belong to a workspace.
+const TABLES: TableSpec[] = [
+  { name: "settings", table: schema.settings },
+  { name: "currencies", table: schema.currencies },
+  { name: "chart_of_accounts", table: schema.chartOfAccounts },
+  { name: "categories", table: schema.categories },
+  { name: "projects", table: schema.projects },
+  { name: "fields", table: schema.fields },
+  { name: "counterparties", table: schema.counterparties },
+  { name: "files", table: schema.files },
+  { name: "transactions", table: schema.transactions },
+  { name: "einvoice_records", table: schema.einvoiceRecords },
+  { name: "einvoice_line_items", table: schema.einvoiceLineItems, parent: { table: schema.einvoiceRecords, key: "einvoiceId" } },
+  { name: "journal_entries", table: schema.journalEntries },
+  { name: "journal_lines", table: schema.journalLines, parent: { table: schema.journalEntries, key: "entryId" } },
+  { name: "account_opening_balances", table: schema.accountOpeningBalances },
+  { name: "bank_statements", table: schema.bankStatements },
+  { name: "bank_statement_matches", table: schema.bankStatementMatches },
+  { name: "app_data", table: schema.appData },
+  { name: "progress_jobs", table: schema.progressJobs },
+  { name: "smart_rules", table: schema.smartRules },
+  { name: "fixed_assets", table: schema.fixedAssets },
+  { name: "ai_chat_sessions", table: schema.aiChatSessions },
+  { name: "ai_chat_messages", table: schema.aiChatMessages, parent: { table: schema.aiChatSessions, key: "sessionId" } }
+]
 
-  const workspace = db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
-  if (!workspace) throw new Error("Không tìm thấy Workspace để sao lưu.")
 
-  const settings = db.select().from(schema.settings).where(eq(schema.settings.workspaceId, workspaceId)).all()
-  const currencies = db.select().from(schema.currencies).where(eq(schema.currencies.workspaceId, workspaceId)).all()
-  const chartOfAccounts = db.select().from(schema.chartOfAccounts).where(eq(schema.chartOfAccounts.workspaceId, workspaceId)).all()
-  const categories = db.select().from(schema.categories).where(eq(schema.categories.workspaceId, workspaceId)).all()
-  const projects = db.select().from(schema.projects).where(eq(schema.projects.workspaceId, workspaceId)).all()
-  const fields = db.select().from(schema.fields).where(eq(schema.fields.workspaceId, workspaceId)).all()
-  const counterparties = db.select().from(schema.counterparties).where(eq(schema.counterparties.workspaceId, workspaceId)).all()
-  const files = db.select().from(schema.files).where(eq(schema.files.workspaceId, workspaceId)).all()
-  const transactions = db.select().from(schema.transactions).where(eq(schema.transactions.workspaceId, workspaceId)).all()
-  const einvoices = db.select().from(schema.einvoiceRecords).where(eq(schema.einvoiceRecords.workspaceId, workspaceId)).all()
-  const journalEntries = db.select().from(schema.journalEntries).where(eq(schema.journalEntries.workspaceId, workspaceId)).all()
+const REFERENCES = [
+  ["files", "pairedFileId", "files"],
+  ["einvoice_records", "transactionId", "transactions"],
+  ["einvoice_records", "xmlFileId", "files"],
+  ["einvoice_records", "pdfFileId", "files"],
+  ["einvoice_line_items", "einvoiceId", "einvoice_records"],
+  ["journal_entries", "transactionId", "transactions"],
+  ["journal_lines", "entryId", "journal_entries"],
+  ["bank_statements", "matchedTransactionId", "transactions"],
+  ["bank_statement_matches", "statementId", "bank_statements"],
+  ["bank_statement_matches", "transactionId", "transactions"],
+  ["fixed_assets", "sourceTransactionId", "transactions"],
+  ["ai_chat_messages", "sessionId", "ai_chat_sessions"]
+] as const
+const TABLE_BY_NAME = new Map(TABLES.map((spec) => [spec.name, spec]))
 
-  const einvoiceIds = new Set(einvoices.map((e) => e.id))
-  const einvoiceItems = einvoiceIds.size
-    ? db.select().from(schema.einvoiceLineItems).all().filter((it) => einvoiceIds.has(it.einvoiceId))
-    : []
+function scope(db: TTaxDb, spec: TableSpec, workspaceId: string): SQL {
+  const columns = getTableColumns(spec.table)
+  if (!spec.parent) return eq(columns.workspaceId!, workspaceId)
+  const parent = getTableColumns(spec.parent.table)
+  return inArray(columns[spec.parent.key]!, db.select({ id: parent.id! }).from(spec.parent.table).where(eq(parent.workspaceId!, workspaceId)))
+}
 
-  const entryIds = new Set(journalEntries.map((e) => e.id))
-  const journalLines = entryIds.size
-    ? db.select().from(schema.journalLines).all().filter((ln) => entryIds.has(ln.entryId))
-    : []
+function object(value: unknown, label: string): Row {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Dữ liệu sao lưu không hợp lệ: ${label}`)
+  return value as Row
+}
 
-  const bankStatements = db.select().from(schema.bankStatements).where(eq(schema.bankStatements.workspaceId, workspaceId)).all()
-  const appData = db.select().from(schema.appData).where(eq(schema.appData.workspaceId, workspaceId)).all()
-
-  zip.file(
-    "manifest.json",
-    JSON.stringify({ format: BACKUP_FORMAT_VERSION, exportedAt: new Date().toISOString(), workspaceId }, null, 2)
-  )
-  zip.file("workspace.json", JSON.stringify(workspace, null, 2))
-  zip.file("settings.json", JSON.stringify(settings, null, 2))
-  zip.file("currencies.json", JSON.stringify(currencies, null, 2))
-  zip.file("chart_of_accounts.json", JSON.stringify(chartOfAccounts, null, 2))
-  zip.file("categories.json", JSON.stringify(categories, null, 2))
-  zip.file("projects.json", JSON.stringify(projects, null, 2))
-  zip.file("fields.json", JSON.stringify(fields, null, 2))
-  zip.file("counterparties.json", JSON.stringify(counterparties, null, 2))
-  zip.file("files.json", JSON.stringify(files, null, 2))
-  zip.file("transactions.json", JSON.stringify(transactions, null, 2))
-  zip.file("einvoice_records.json", JSON.stringify(einvoices, null, 2))
-  zip.file("einvoice_line_items.json", JSON.stringify(einvoiceItems, null, 2))
-  zip.file("journal_entries.json", JSON.stringify(journalEntries, null, 2))
-  zip.file("journal_lines.json", JSON.stringify(journalLines, null, 2))
-  zip.file("bank_statements.json", JSON.stringify(bankStatements, null, 2))
-  zip.file("app_data.json", JSON.stringify(appData, null, 2))
-
-  const vaultFolder = zip.folder("vault")
-  for (const f of files) {
-    if (vault.exists(f.relativePath)) {
-      vaultFolder?.file(f.relativePath, vault.readFile(f.relativePath))
+function validateRow(value: unknown, table: AnySQLiteTable, label: string): Row {
+  const row = object(value, label)
+  const columns = getTableColumns(table)
+  for (const key of Object.keys(row)) {
+    if (!Object.hasOwn(columns, key)) throw new Error(`Cột không hợp lệ: ${label}.${key}`)
+  }
+  for (const [key, column] of Object.entries(columns)) {
+    const value = row[key]
+    if (value === undefined) {
+      if ((column.notNull && !column.hasDefault) || column.primary) throw new Error(`Thiếu cột ${label}.${key}`)
+      continue
+    }
+    if (value === null) {
+      if (column.notNull || column.primary) throw new Error(`Cột rỗng: ${label}.${key}`)
+      continue
+    }
+    if (typeof value !== column.dataType || (typeof value === "number" && (!Number.isFinite(value) || (column.getSQLType() === "integer" && !Number.isSafeInteger(value))))) {
+      throw new Error(`Kiểu cột không hợp lệ: ${label}.${key}`)
+    }
+    if ((key === "id" || key === "workspaceId") && (typeof value !== "string" || !value || value.includes("\0"))) {
+      throw new Error(`Mã không hợp lệ: ${label}.${key}`)
+    }
+    if (key.endsWith("Json") && typeof value === "string") {
+      try { JSON.parse(value) } catch { throw new Error(`JSON không hợp lệ: ${label}.${key}`) }
     }
   }
+  return row
+}
 
+function workspaceIdentifier(value: unknown): asserts value is string {
+  if (typeof value !== "string" || !value || /[\\/:\0]/.test(value) || [".", ".."].includes(value)) throw new Error("Mã workspace không hợp lệ.")
+}
+
+function safeAppData(rows: Row[]): Row[] {
+  // Only the known non-secret schedule fields can leave this machine, including legacy imports.
+  return rows.filter((row) => row.app === "email_schedule").map((row) => {
+    const data = object(JSON.parse(String(row.dataJson)), "email_schedule")
+    return { ...row, dataJson: JSON.stringify({ enabled: data.enabled === true, intervalMinutes: typeof data.intervalMinutes === "number" && Number.isFinite(data.intervalMinutes) ? data.intervalMinutes : 15 }) }
+  })
+}
+
+function validateReferences(tables: Map<string, Row[]>): void {
+  const ids = new Map([...tables].map(([name, rows]) => [name, new Set(rows.map((row) => row.id))]))
+  const reference = (table: string, key: string, target: string) => {
+    for (const row of tables.get(table)!) {
+      const value = row[key]
+      if (value !== null && value !== undefined && !ids.get(target)!.has(value)) throw new Error(`Tham chiếu ngoài workspace: ${table}.${key}`)
+    }
+  }
+  for (const [table, key, target] of REFERENCES) reference(table, key, target)
+  for (const row of tables.get("transactions")!) {
+    const fileIds: unknown = JSON.parse(String(row.filesJson ?? "[]"))
+    if (!Array.isArray(fileIds) || fileIds.some((id) => typeof id !== "string" || !ids.get("files")!.has(id))) throw new Error("Tham chiếu file ngoài workspace: transactions.filesJson")
+  }
+}
+
+function assertCanReplace(db: TTaxDb, workspaceId: string, tables: Map<string, Row[]>): void {
+  const existing = db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+  if (existing?.lockDate) throw new Error("Không thể phục hồi đè workspace đã khóa sổ; thao tác này có thể làm yếu khóa sổ.")
+  // Old versions could create cross-workspace links; cascading deletion must not damage their owners.
+  if (existing) {
+    for (const [name, key, targetName] of REFERENCES) {
+      const source = TABLE_BY_NAME.get(name)!
+      const target = TABLE_BY_NAME.get(targetName)!
+      const columns = getTableColumns(source.table)
+      const targetId = getTableColumns(target.table).id!
+      const foreignLink = db.select({ id: columns.id! }).from(source.table).where(and(
+        not(scope(db, source, workspaceId)),
+        inArray(columns[key]!, db.select({ id: targetId }).from(target.table).where(scope(db, target, workspaceId)))
+      )).get()
+      if (foreignLink) throw new Error(`Workspace đang có tham chiếu chéo; chưa thể thay thế: ${name}.${key}`)
+    }
+  }
+  for (const spec of TABLES) {
+    const id = getTableColumns(spec.table).id!
+    const rows = tables.get(spec.name)!
+    for (let start = 0; start < rows.length; start += 400) {
+      const incomingIds = rows.slice(start, start + 400).map((row) => String(row.id))
+      const collision = db.select({ id }).from(spec.table).where(and(inArray(id, incomingIds), not(scope(db, spec, workspaceId)))).get()
+      if (collision) throw new Error(`Trùng mã với workspace khác: ${spec.name}`)
+    }
+  }
+}
+
+export async function exportWorkspaceBackupZip(db: TTaxDb, vault: VaultStorage, workspaceId: string): Promise<Buffer> {
+  workspaceIdentifier(workspaceId)
+  const zip = new JSZip()
+  // The SQL snapshot is synchronous so no other writer can split the exported tables.
+  const snapshot = db.transaction((tx) => {
+    const workspace = tx.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!workspace) throw new Error("Không tìm thấy Workspace để sao lưu.")
+    const tables = new Map<string, Row[]>()
+    for (const spec of TABLES) tables.set(spec.name, tx.select().from(spec.table).where(scope(tx, spec, workspaceId)).all())
+    tables.set("app_data", safeAppData(tables.get("app_data")!))
+    return { workspace, tables }
+  })
+  validateReferences(snapshot.tables)
+  zip.file("manifest.json", JSON.stringify({ format: BACKUP_FORMAT_VERSION, exportedAt: new Date().toISOString(), workspaceId, excluded: ["global_caches", "secret_app_data"] }))
+  zip.file("workspace.json", JSON.stringify(snapshot.workspace))
+  for (const [name, rows] of snapshot.tables) zip.file(`${name}.json`, JSON.stringify(rows))
+  if (snapshot.workspace.logoPath && !snapshot.tables.get("files")!.some((file) => file.relativePath === snapshot.workspace.logoPath)) throw new Error("Logo workspace chưa có trong danh sách file vault.")
+  for (const file of snapshot.tables.get("files")!) {
+    const relativePath = String(file.relativePath)
+    vault.resolvePath(relativePath)
+    if (!relativePath.startsWith(`${workspaceId}/`)) throw new Error("Đường dẫn file không thuộc workspace.")
+    const buffer = vault.readFile(relativePath)
+    if (buffer.length !== file.sizeBytes || createHash("sha256").update(buffer).digest("hex") !== file.sha256) throw new Error(`File vault bị thiếu hoặc sai checksum: ${file.id}`)
+    zip.file(`vault/${relativePath}`, buffer)
+  }
   return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" })
 }
 
-export async function restoreWorkspaceBackupZip(
-  db: TTaxDb,
-  vault: VaultStorage,
-  zipBuffer: Buffer
-): Promise<{ workspaceId: string; restoredTransactions: number; restoredFiles: number }> {
-  const zip = await JSZip.loadAsync(zipBuffer)
-  const manifestText = await zip.file("manifest.json")?.async("string")
-  if (!manifestText) throw new Error("Tệp sao lưu không hợp lệ (thiếu manifest.json).")
-  const manifest = JSON.parse(manifestText) as { format: string; workspaceId: string }
-  if (manifest.format !== BACKUP_FORMAT_VERSION) {
-    throw new Error(`Phiên bản sao lưu không tương thích: ${manifest.format}`)
-  }
-
-  const readTable = async <T>(name: string): Promise<T[]> => {
-    const raw = await zip.file(name)?.async("string")
-    return raw ? (JSON.parse(raw) as T[]) : []
-  }
-
-  const workspace = JSON.parse((await zip.file("workspace.json")?.async("string")) ?? "{}") as typeof schema.workspaces.$inferInsert
-  if (!workspace.id) throw new Error("Thiếu thông tin workspace.json trong bản sao lưu.")
-
-  // Restore files to disk first
-  const fileRows = await readTable<typeof schema.files.$inferInsert>("files.json")
-  for (const f of fileRows) {
-    const fileEntry = zip.file(`vault/${f.relativePath}`)
-    if (fileEntry) {
-      const buf = await fileEntry.async("nodebuffer")
-      const abs = vault.resolvePath(f.relativePath)
-      const { mkdirSync, writeFileSync } = await import("node:fs")
-      const { dirname } = await import("node:path")
-      mkdirSync(dirname(abs), { recursive: true })
-      writeFileSync(abs, buf)
+export async function restoreWorkspaceBackupZip(db: TTaxDb, vault: VaultStorage, zipBuffer: Buffer): Promise<{ workspaceId: string; restoredTransactions: number; restoredFiles: number }> {
+  const zip = await JSZip.loadAsync(zipBuffer, { checkCRC32: true })
+  for (const entry of Object.values(zip.files)) {
+    const name = entry.unsafeOriginalName ?? entry.name
+    const parts = name.replace(/\/$/, "").split("/")
+    if (!name || name.startsWith("/") || /[\\\0]/.test(name) || /^[A-Za-z]:/.test(name) || parts.some((part) => !part || part === "." || part === "..") || name !== entry.name || (Number(entry.unixPermissions) & 0o170000) === 0o120000) {
+      throw new Error("Đường dẫn ZIP không hợp lệ hoặc chứa symlink.")
     }
   }
-
-  const settingsRows = await readTable<typeof schema.settings.$inferInsert>("settings.json")
-  const currencyRows = await readTable<typeof schema.currencies.$inferInsert>("currencies.json")
-  const coaRows = await readTable<typeof schema.chartOfAccounts.$inferInsert>("chart_of_accounts.json")
-  const catRows = await readTable<typeof schema.categories.$inferInsert>("categories.json")
-  const projRows = await readTable<typeof schema.projects.$inferInsert>("projects.json")
-  const fieldRows = await readTable<typeof schema.fields.$inferInsert>("fields.json")
-  const cpRows = await readTable<typeof schema.counterparties.$inferInsert>("counterparties.json")
-  const txRows = await readTable<typeof schema.transactions.$inferInsert>("transactions.json")
-  const einvRows = await readTable<typeof schema.einvoiceRecords.$inferInsert>("einvoice_records.json")
-  const einvItemRows = await readTable<typeof schema.einvoiceLineItems.$inferInsert>("einvoice_line_items.json")
-  const jeRows = await readTable<typeof schema.journalEntries.$inferInsert>("journal_entries.json")
-  const jlRows = await readTable<typeof schema.journalLines.$inferInsert>("journal_lines.json")
-  const bankRows = await readTable<typeof schema.bankStatements.$inferInsert>("bank_statements.json")
-  const appRows = await readTable<typeof schema.appData.$inferInsert>("app_data.json")
-
-  // Replace workspace cleanly inside single atomic SQLite transaction (FK cascade clears children)
-  db.transaction((tx) => {
-    tx.delete(schema.workspaces).where(eq(schema.workspaces.id, workspace.id)).run()
-    tx.insert(schema.workspaces).values(workspace).run()
-    if (settingsRows.length) tx.insert(schema.settings).values(settingsRows).run()
-    if (currencyRows.length) tx.insert(schema.currencies).values(currencyRows).run()
-    if (coaRows.length) tx.insert(schema.chartOfAccounts).values(coaRows).run()
-    if (catRows.length) tx.insert(schema.categories).values(catRows).run()
-    if (projRows.length) tx.insert(schema.projects).values(projRows).run()
-    if (fieldRows.length) tx.insert(schema.fields).values(fieldRows).run()
-    if (cpRows.length) tx.insert(schema.counterparties).values(cpRows).run()
-    if (fileRows.length) tx.insert(schema.files).values(fileRows).run()
-    if (txRows.length) tx.insert(schema.transactions).values(txRows).run()
-    if (einvRows.length) tx.insert(schema.einvoiceRecords).values(einvRows).run()
-    if (einvItemRows.length) tx.insert(schema.einvoiceLineItems).values(einvItemRows).run()
-    if (jeRows.length) tx.insert(schema.journalEntries).values(jeRows).run()
-    if (jlRows.length) tx.insert(schema.journalLines).values(jlRows).run()
-    if (bankRows.length) tx.insert(schema.bankStatements).values(bankRows).run()
-    if (appRows.length) tx.insert(schema.appData).values(appRows).run()
-  })
-
-  return {
-    workspaceId: workspace.id,
-    restoredTransactions: txRows.length,
-    restoredFiles: fileRows.length
+  const readJson = async (name: string, required = true): Promise<unknown> => {
+    const entry = zip.file(name)
+    if (!entry) {
+      if (required) throw new Error(`Tệp sao lưu thiếu ${name}.`)
+      return []
+    }
+    try { return JSON.parse(await entry.async("string")) } catch { throw new Error(`JSON sao lưu không hợp lệ: ${name}`) }
   }
+  const manifest = object(await readJson("manifest.json"), "manifest")
+  if (![BACKUP_FORMAT_VERSION, LEGACY_FORMAT_VERSION].includes(String(manifest.format))) throw new Error("Phiên bản sao lưu không tương thích.")
+  const workspace = validateRow(await readJson("workspace.json"), schema.workspaces, "workspace") as typeof schema.workspaces.$inferInsert
+  workspaceIdentifier(workspace.id)
+  if (manifest.workspaceId !== workspace.id) throw new Error("Workspace trong manifest không khớp dữ liệu.")
+  if (workspace.lockDate && (!/^\d{4}-\d{2}-\d{2}$/.test(workspace.lockDate) || Number.isNaN(Date.parse(workspace.lockDate)) || new Date(workspace.lockDate).toISOString().slice(0, 10) !== workspace.lockDate)) throw new Error("Ngày khóa sổ trong bản sao lưu không hợp lệ.")
+  const tables = new Map<string, Row[]>()
+  for (const spec of TABLES) {
+    const value = await readJson(`${spec.name}.json`, manifest.format === BACKUP_FORMAT_VERSION)
+    if (!Array.isArray(value)) throw new Error(`Bảng sao lưu không hợp lệ: ${spec.name}`)
+    const rows = value.map((row, index) => validateRow(row, spec.table, `${spec.name}[${index}]`))
+    if (new Set(rows.map((row) => row.id)).size !== rows.length) throw new Error(`Trùng mã trong bản sao lưu: ${spec.name}`)
+    if (!spec.parent && rows.some((row) => row.workspaceId !== workspace.id)) throw new Error(`Dữ liệu ngoài workspace: ${spec.name}`)
+    tables.set(spec.name, rows)
+  }
+  tables.set("app_data", safeAppData(tables.get("app_data")!))
+  validateReferences(tables)
+  assertCanReplace(db, workspace.id, tables)
+  const fileRows = tables.get("files")!
+  const paths = new Set<string>()
+  const payloads: { row: Row; buffer: Buffer }[] = []
+  for (const row of fileRows) {
+    const relativePath = String(row.relativePath)
+    vault.resolvePath(relativePath)
+    if (!relativePath.startsWith(`${workspace.id}/`) || paths.has(relativePath)) throw new Error("Đường dẫn vault trùng hoặc ngoài workspace.")
+    paths.add(relativePath)
+    const entry = zip.file(`vault/${relativePath}`)
+    if (!entry) throw new Error(`Bản sao lưu thiếu file vault: ${row.id}`)
+    const buffer = await entry.async("nodebuffer")
+    if (buffer.length !== row.sizeBytes || createHash("sha256").update(buffer).digest("hex") !== row.sha256) throw new Error(`Checksum file sao lưu không khớp: ${row.id}`)
+    payloads.push({ row, buffer })
+  }
+  if (workspace.logoPath && !paths.has(workspace.logoPath)) throw new Error("Logo tham chiếu file ngoài workspace.")
+  // A unique destination keeps previous files intact until SQLite commits and makes rollback local.
+  const restoreDir = `${workspace.id}/restore-${randomUUID()}`
+  let staged = false
+  try {
+    if (payloads.length) {
+      mkdirSync(vault.resolvePath(workspace.id), { recursive: true })
+      mkdirSync(vault.resolvePath(restoreDir))
+      staged = true
+      for (const { row, buffer } of payloads) {
+        const wasLogo = row.relativePath === workspace.logoPath
+        row.relativePath = `${restoreDir}/${randomUUID()}`
+        if (wasLogo) workspace.logoPath = String(row.relativePath)
+        writeFileSync(vault.resolvePath(String(row.relativePath)), buffer, { flag: "wx" })
+      }
+    }
+    db.transaction((tx) => {
+      assertCanReplace(tx, workspace.id, tables)
+      tx.delete(schema.workspaces).where(eq(schema.workspaces.id, workspace.id)).run()
+      tx.insert(schema.workspaces).values(workspace).run()
+      for (const spec of TABLES) {
+        for (const row of tables.get(spec.name)!) tx.insert(spec.table).values(row).run()
+      }
+      repairWorkspaceAccountCatalog(tx, workspace.id)
+      // Explicit workspace refresh also repairs old installations with missing/stale triggers.
+      tx.run(sql`DELETE FROM transactions_fts WHERE workspace_id = ${workspace.id}`)
+      tx.run(sql`INSERT INTO transactions_fts(tx_id, workspace_id, name, merchant, merchant_tax_code, invoice_number, description, note, extracted_text)
+        SELECT id, workspace_id, coalesce(name,''), coalesce(merchant,''), coalesce(merchant_tax_code,''), coalesce(invoice_number,''), coalesce(description,''), coalesce(note,''), coalesce(extracted_text,'')
+        FROM transactions WHERE workspace_id = ${workspace.id}`)
+    })
+  } catch (error) {
+    if (staged) rmSync(vault.resolvePath(restoreDir), { recursive: true, force: true })
+    throw error
+  }
+  return { workspaceId: workspace.id, restoredTransactions: tables.get("transactions")!.length, restoredFiles: fileRows.length }
 }

@@ -1,6 +1,7 @@
 import Database from "better-sqlite3"
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3"
 import { randomUUID } from "node:crypto"
+import { and, eq, inArray } from "drizzle-orm"
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 import {
@@ -480,6 +481,7 @@ export function openTTaxDatabase(dbPath: string): DatabaseConnection {
   }
   const db = drizzle(sqlite, { schema })
   seedLegalRules(db)
+  migrateAccountCatalog(db)
   return {
     sqlite,
     db,
@@ -487,10 +489,63 @@ export function openTTaxDatabase(dbPath: string): DatabaseConnection {
   }
 }
 
+function migrateAccountCatalog(db: TTaxDb): void {
+  db.transaction((tx) => {
+    for (const ws of tx.select({ id: schema.workspaces.id }).from(schema.workspaces).all()) {
+      repairWorkspaceAccountCatalog(tx, ws.id)
+    }
+  })
+}
+
+export function repairWorkspaceAccountCatalog(
+  writer: Pick<TTaxDb, "select" | "insert" | "update" | "run">,
+  workspaceId: string
+): void {
+  const ws = writer.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+  if (!ws) throw new Error("Không tìm thấy workspace để cập nhật danh mục tài khoản.")
+  const existing = writer.select().from(schema.chartOfAccounts).where(eq(schema.chartOfAccounts.workspaceId, workspaceId)).all()
+  const keys = new Set(existing.map((account) => `${account.regime}:${account.code}`))
+  const allRegimes: AccountingRegime[] = ["TT99_2025", "TT200_2014", "TT133_2016", "HKD_2026"]
+  for (const regime of allRegimes) {
+    for (const account of getAccountsForRegime(regime)) {
+      if (keys.has(`${regime}:${account.code}`)) continue
+      writer.insert(schema.chartOfAccounts).values({
+        id: randomUUID(), workspaceId, regime, ...account, isActive: regime === ws.accountingRegime
+      }).onConflictDoNothing().run()
+    }
+  }
+
+  const oldStock = new Map(getAccountsForRegime("TT200_2014").map((account) => [account.code, account]))
+  const currentTT133 = new Map(getAccountsForRegime("TT133_2016").map((account) => [account.code, account]))
+  const customTT133Codes = new Set<string>()
+  for (const account of existing.filter((row) => row.regime === "TT133_2016")) {
+    const old = oldStock.get(account.code)
+    // A renamed account or altered hierarchy/nature belongs to the workspace and must be preserved.
+    if (!old || account.name !== old.name || account.parentCode !== (old.parentCode ?? null) || account.nature !== old.nature) {
+      customTT133Codes.add(account.code)
+      continue
+    }
+    const current = currentTT133.get(account.code)
+    const patch = current ? (current.name !== account.name ? { name: current.name } : undefined) : (account.isActive ? { isActive: false } : undefined)
+    if (patch) writer.update(schema.chartOfAccounts).set(patch).where(and(
+      eq(schema.chartOfAccounts.id, account.id), eq(schema.chartOfAccounts.workspaceId, workspaceId)
+    )).run()
+  }
+  if (ws.accountingRegime === "TT133_2016") {
+    const oldDefaultExpenses = ["6423", "6424"].filter((code) => !customTT133Codes.has(code))
+    if (oldDefaultExpenses.length) writer.update(schema.fixedAssets).set({ expenseAccount: "6422" }).where(and(
+      eq(schema.fixedAssets.workspaceId, workspaceId), inArray(schema.fixedAssets.expenseAccount, oldDefaultExpenses)
+    )).run()
+  }
+}
+
 export function seedLegalRules(db: TTaxDb): void {
   const existing = db.select({ ruleKey: schema.legalRulesCache.ruleKey }).from(schema.legalRulesCache).all()
   const existingKeys = new Set(existing.map((e) => e.ruleKey))
   for (const rule of DEFAULT_VN_LEGAL_RULES) {
+    if (rule.ruleKey === "vat_non_cash_threshold" && existingKeys.has(rule.ruleKey)) {
+      db.update(schema.legalRulesCache).set({ documentRef: rule.documentRef, effectiveFrom: rule.effectiveFrom, payloadJson: JSON.stringify(rule.payload) }).where(eq(schema.legalRulesCache.ruleKey, rule.ruleKey)).run()
+    }
     if (!existingKeys.has(rule.ruleKey)) {
       db.insert(schema.legalRulesCache)
         .values({
@@ -611,16 +666,16 @@ export function ensureDefaultWorkspace(db: TTaxDb) {
   return db.select().from(schema.workspaces).all()[0]!
 }
 
-export function searchTransactionsFts(sqlite: Database.Database, workspaceId: string, query: string): string[] {
-  const tokens = query
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((t) => `"${t.replace(/"/g, '""')}"*`)
-  if (tokens.length === 0) return []
-  const matchExpr = tokens.join(" AND ")
-  const rows = sqlite
-    .prepare("SELECT tx_id FROM transactions_fts WHERE workspace_id = ? AND transactions_fts MATCH ? LIMIT 500")
-    .all(workspaceId, matchExpr) as Array<{ tx_id: string }>
+export function transactionFtsMatch(query: string): string {
+  return query.trim().split(/\s+/).filter(Boolean).map((t) => `"${t.replace(/"/g, '""')}"*`).join(" AND ")
+}
+
+export function searchTransactionsFts(sqlite: Database.Database, workspaceId: string, query: string, options: { limit?: number; offset?: number } = {}): string[] {
+  const matchExpr = transactionFtsMatch(query)
+  if (!matchExpr) return []
+  const limit = options.limit === undefined ? -1 : Math.max(0, Math.floor(options.limit))
+  const offset = Math.max(0, Math.floor(options.offset ?? 0))
+  const rows = sqlite.prepare("SELECT tx_id FROM transactions_fts WHERE workspace_id = ? AND transactions_fts MATCH ? ORDER BY rowid LIMIT ? OFFSET ?")
+    .all(workspaceId, matchExpr, limit, offset) as Array<{ tx_id: string }>
   return rows.map((r) => r.tx_id)
 }

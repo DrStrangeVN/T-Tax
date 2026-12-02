@@ -18,7 +18,9 @@ import {
   exportMisaImportExcelBuffer,
   exportTransactionsCsvAndZip,
   extractTT78Xml,
+  extractDocumentText as extractDocumentTextContent,
   getHistoricalExchangeRate,
+  getAccountsForRegime,
   lookupVietnamTaxCode,
   matchBankRowsToTransactions,
   matchSmartRule,
@@ -71,7 +73,7 @@ import {
 } from "@t-tax/core"
 import type Database from "better-sqlite3"
 import * as schema from "./schema.js"
-import { ensureDefaultWorkspace, searchTransactionsFts, seedWorkspaceDefaults, type TTaxDb } from "./client.js"
+import { ensureDefaultWorkspace, searchTransactionsFts, transactionFtsMatch, seedWorkspaceDefaults, type TTaxDb } from "./client.js"
 import type { VaultStorage } from "./vault.js"
 import { exportWorkspaceBackupZip, restoreWorkspaceBackupZip } from "./backup.js"
 
@@ -151,13 +153,30 @@ export class TTaxService {
     return enrichWorkspaceRow(this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, id)).get()!)
   }
 
+  private getNonCashThresholdOverride(workspaceId: string): number | undefined {
+    const settings = this.getSettings(workspaceId)
+    const value = Number(settings.tax_non_cash_threshold_vnd)
+    return settings.tax_non_cash_threshold_override_enabled === "true" && Number.isFinite(value) && value > 0 ? value : undefined
+  }
+
   private assertNotLocked(lockDate: string | null | undefined, docDate: string | null | undefined) {
-    if (!lockDate || !docDate) return
-    const d = docDate.slice(0, 10)
+    if (!lockDate) return
+    const d = docDate?.slice(0, 10)
+    if (!d || !/^\d{4}-\d{2}-\d{2}$/.test(d) || !Number.isFinite(Date.parse(d)) || new Date(d).toISOString().slice(0, 10) !== d) {
+      throw new Error("Chứng từ thiếu ngày hợp lệ; không được sửa trong workspace đã khóa sổ.")
+    }
     if (d <= lockDate) {
       const [y, m, day] = lockDate.split("-")
       throw new Error(`Kỳ kế toán đã khóa đến hết ngày ${day}/${m}/${y}. Mở Cài đặt -> Khóa sổ để điều chỉnh.`)
     }
+  }
+
+  private assertTransactionUnlocked(workspaceId: string, id: string, lockDate: string | null | undefined, docDate: string | null | undefined) {
+    this.assertNotLocked(lockDate, docDate)
+    if (!lockDate) return
+    const entries = this.db.select({ date: schema.journalEntries.voucherDate }).from(schema.journalEntries)
+      .where(and(eq(schema.journalEntries.workspaceId, workspaceId), eq(schema.journalEntries.transactionId, id))).all()
+    for (const entry of entries) this.assertNotLocked(lockDate, entry.date)
   }
 
   updateWorkspace(
@@ -223,7 +242,7 @@ export class TTaxService {
   searchGlobal(workspaceId: string, query: string) {
     const q = query.trim()
     if (!q) return { transactions: [], counterparties: [] }
-    const ftsIds = searchTransactionsFts(this.sqlite, workspaceId, q).slice(0, 8)
+    const ftsIds = searchTransactionsFts(this.sqlite, workspaceId, q, { limit: 8 })
     const transactions =
       ftsIds.length > 0
         ? this.db
@@ -260,6 +279,7 @@ export class TTaxService {
   }
 
   setSetting(workspaceId: string, code: string, value: string, name?: string) {
+    if (code === "tax_non_cash_threshold_vnd" && value.trim() && (!Number.isFinite(Number(value)) || Number(value) <= 0)) throw new Error("Ngưỡng thanh toán phải là số dương hoặc để trống để tự động theo ngày.")
     const existing = this.db
       .select()
       .from(schema.settings)
@@ -272,6 +292,9 @@ export class TTaxService {
         .insert(schema.settings)
         .values({ id: randomUUID(), workspaceId, code, name: name ?? code, value })
         .run()
+    }
+    if (code === "tax_non_cash_threshold_vnd" && value !== (existing?.value ?? "")) {
+      this.setSetting(workspaceId, "tax_non_cash_threshold_override_enabled", value.trim() ? "true" : "false")
     }
     return this.getSettings(workspaceId)
   }
@@ -421,7 +444,10 @@ export class TTaxService {
     const cond = regime
       ? and(eq(schema.chartOfAccounts.workspaceId, workspaceId), eq(schema.chartOfAccounts.regime, regime))
       : eq(schema.chartOfAccounts.workspaceId, workspaceId)
+    const valid = new Set(getAccountsForRegime("TT133_2016").map((a) => a.code))
+    const legacy = new Map(getAccountsForRegime("TT200_2014").map((a) => [a.code, a.name]))
     return this.db.select().from(schema.chartOfAccounts).where(cond).orderBy(schema.chartOfAccounts.code).all()
+      .filter((a) => !(a.regime === "TT133_2016" && !a.isActive && !valid.has(a.code) && legacy.get(a.code) === a.name))
   }
 
   listLegalRules() {
@@ -585,12 +611,19 @@ export class TTaxService {
     return renderEInvoiceHtml(parsed, sig)
   }
 
+  async extractDocumentText(workspaceId: string, fileId: string, providers: LLMProviderConfig[], options?: { format?: "text" | "markdown" }, signal?: AbortSignal) {
+    const file = this.db.select().from(schema.files).where(and(eq(schema.files.id, fileId), eq(schema.files.workspaceId, workspaceId))).get()
+    if (!file) throw new Error("Không tìm thấy chứng từ trong workspace.")
+    signal?.throwIfAborted()
+    return extractDocumentTextContent({ filename: file.filename, mimetype: file.mimetype, buffer: this.vault.readFile(file.relativePath), providers, format: options?.format, signal })
+  }
+
   async analyzeFile(
     workspaceId: string,
     fileId: string,
     providers: LLMProviderConfig[],
     onRateLimit?: () => void,
-    opts?: { preferredProvider?: LLMProviderType }
+    opts?: { preferredProvider?: LLMProviderType; signal?: AbortSignal }
   ): Promise<DocumentAnalysisOutcome> {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
     const file = this.db
@@ -617,7 +650,7 @@ export class TTaxService {
         .map((r) => r.uniqueKey)
     )
 
-    const threshold = Number(settingsMap.tax_non_cash_threshold_vnd || 20_000_000)
+    const threshold = this.getNonCashThresholdOverride(workspaceId)
 
     const outcome = await analyzeDocumentHybrid({
       filename: file.filename,
@@ -633,10 +666,13 @@ export class TTaxService {
       promptTemplate: settingsMap.prompt_analyse_new_file,
       imageFormat: (settingsMap.llm_attachment_format as AttachmentImageFormat) || "webp",
       existingUniqueKeys: existingKeys,
-      nonCashThresholdVnd: Number.isFinite(threshold) ? threshold : 20_000_000,
+      nonCashThresholdVnd: threshold,
+      signal: opts?.signal,
       preferredProvider: opts?.preferredProvider,
       onRateLimit
     })
+
+    opts?.signal?.throwIfAborted()
 
     // Enrich direction automatically from Workspace MST
     if (outcome.parsedEInvoice) {
@@ -898,7 +934,7 @@ export class TTaxService {
       .where(and(eq(schema.transactions.workspaceId, workspaceId), eq(schema.transactions.id, txId)))
       .get()
     if (!row) return { restoredFileIds: [] as string[] }
-    this.assertNotLocked(ws?.lockDate, row.issuedAt)
+    this.assertTransactionUnlocked(workspaceId, txId, ws?.lockDate, row.issuedAt)
 
     const fileIds = (() => {
       try {
@@ -1026,7 +1062,7 @@ export class TTaxService {
     providers: LLMProviderConfig[],
     onProgress?: (ev: BatchAnalyzeProgressEvent) => void,
     shouldCancel?: () => boolean,
-    opts?: { preferredProvider?: LLMProviderType }
+    opts?: { preferredProvider?: LLMProviderType; signal?: AbortSignal }
   ) {
     const jobId = randomUUID()
     const uniqueIds = [...new Set(fileIds)]
@@ -1043,7 +1079,7 @@ export class TTaxService {
 
     const worker = async () => {
       while (cursor < uniqueIds.length) {
-        if (shouldCancel?.()) {
+        if (shouldCancel?.() || opts?.signal?.aborted) {
           cancelled = true
           return
         }
@@ -1057,6 +1093,7 @@ export class TTaxService {
           done++
           onProgress?.({ jobId, done, total, currentFileId: fileId, currentFilename: fname, status: "running" })
         } catch (err) {
+          if (shouldCancel?.() || opts?.signal?.aborted) { cancelled = true; return }
           done++
           onProgress?.({
             jobId,
@@ -1078,9 +1115,9 @@ export class TTaxService {
       total,
       currentFileId: "",
       currentFilename: "",
-      status: cancelled ? "cancelled" : "done"
+      status: cancelled || opts?.signal?.aborted ? "cancelled" : "done"
     })
-    return { jobId, done, total, cancelled }
+    return { jobId, done, total, cancelled: cancelled || Boolean(opts?.signal?.aborted) }
   }
 
   async batchApproveCleanXml(workspaceId: string, fileIds: string[]) {
@@ -1188,11 +1225,7 @@ export class TTaxService {
     })
 
     for (const t of linkedTxs) {
-      if (ws?.lockDate && t.issuedAt && t.issuedAt <= ws.lockDate) {
-        throw new Error(
-          `Không thể xóa chứng từ đang gắn với giao dịch ${t.invoiceNumber || t.merchant || t.id} thuộc kỳ đã khóa sổ (${ws.lockDate}).`
-        )
-      }
+      this.assertTransactionUnlocked(workspaceId, t.id, ws?.lockDate, t.issuedAt)
     }
 
     if (linkedTxs.length > 0 && !opts.force) {
@@ -1390,11 +1423,8 @@ export class TTaxService {
     if (filters.dateTo) conds.push(lte(schema.transactions.issuedAt, filters.dateTo))
 
     if (filters.search?.trim()) {
-      const ftsIds = searchTransactionsFts(this.sqlite, workspaceId, filters.search)
-      if (ftsIds.length === 0) {
-        return { rows: [], total: 0, summary: { preTaxSum: 0, vatSum: 0, totalSum: 0 } }
-      }
-      conds.push(inArray(schema.transactions.id, ftsIds))
+      const match = transactionFtsMatch(filters.search)
+      conds.push(sql`${schema.transactions.id} IN (SELECT tx_id FROM transactions_fts WHERE workspace_id = ${workspaceId} AND transactions_fts MATCH ${match})`)
     }
 
     const whereClause = and(...conds)
@@ -1424,8 +1454,9 @@ export class TTaxService {
     const vatSum = Number(aggRow?.vatSum ?? 0)
     const totalSum = Number(aggRow?.totalSum ?? 0)
 
-    const offset = filters.offset ?? 0
-    const limit = filters.limit ?? 500
+    orderExpr.push(asc(schema.transactions.id))
+    const offset = Number.isFinite(filters.offset) ? Math.max(0, Math.floor(filters.offset!)) : 0
+    const limit = Number.isFinite(filters.limit) ? Math.max(1, Math.floor(filters.limit!)) : 500
     const rows = filters.lightweight
       ? this.db
           .select({
@@ -1646,7 +1677,9 @@ export class TTaxService {
         .where(and(eq(schema.transactions.id, id), eq(schema.transactions.workspaceId, workspaceId)))
         .get()
       if (!existing) return
-      this.assertNotLocked(ws?.lockDate, patch.issuedAt ?? existing.issuedAt)
+      this.assertTransactionUnlocked(workspaceId, id, ws?.lockDate, existing.issuedAt)
+      if (patch.issuedAt !== undefined) this.assertNotLocked(ws?.lockDate, patch.issuedAt)
+      if (["id", "workspaceId", "createdAt"].some((key) => key in patch)) throw new Error("Không được thay đổi định danh giao dịch.")
 
       const nextPatch: Partial<typeof schema.transactions.$inferInsert> = { ...patch, updatedAt: new Date().toISOString() }
       const baseCur = ws?.baseCurrency || "VND"
@@ -1717,7 +1750,7 @@ export class TTaxService {
         }
       }
     })
-    return this.db.select().from(schema.transactions).where(eq(schema.transactions.id, id)).get()
+    return this.db.select().from(schema.transactions).where(and(eq(schema.transactions.id, id), eq(schema.transactions.workspaceId, workspaceId))).get()
   }
 
   bulkUpdateTransactions(
@@ -1726,6 +1759,7 @@ export class TTaxService {
     patch: Partial<Pick<typeof schema.transactions.$inferInsert, "categoryCode" | "projectCode" | "paymentStatus">>
   ) {
     if (!ids.length) return 0
+    if (Object.keys(patch).some((key) => !["categoryCode", "projectCode", "paymentStatus"].includes(key))) throw new Error("Trường cập nhật hàng loạt không hợp lệ.")
     this.db.transaction((tx) => {
       const ws = tx.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
       const targetRows = tx
@@ -1734,7 +1768,7 @@ export class TTaxService {
         .where(and(eq(schema.transactions.workspaceId, workspaceId), inArray(schema.transactions.id, ids)))
         .all()
       for (const r of targetRows) {
-        this.assertNotLocked(ws?.lockDate, r.issuedAt)
+        this.assertTransactionUnlocked(workspaceId, r.id, ws?.lockDate, r.issuedAt)
       }
 
       tx.update(schema.transactions)
@@ -1796,7 +1830,7 @@ export class TTaxService {
         .where(and(eq(schema.transactions.workspaceId, workspaceId), inArray(schema.transactions.id, ids)))
         .all()
       for (const r of rows) {
-        this.assertNotLocked(ws?.lockDate, r.issuedAt)
+        this.assertTransactionUnlocked(workspaceId, r.id, ws?.lockDate, r.issuedAt)
       }
 
       // Reset linked bank statements back to unmatched (or partial if other multi-matches remain)
@@ -1993,14 +2027,19 @@ export class TTaxService {
   updateJournalLine(lineId: string, patch: { debitAccount?: string; creditAccount?: string; amountVnd?: number; description?: string }) {
     const row = this.sqlite
       .prepare(
-        `SELECT je.workspace_id AS workspaceId, je.voucher_date AS voucherDate, w.lock_date AS lockDate
+        `SELECT je.workspace_id AS workspaceId, je.voucher_date AS voucherDate, w.lock_date AS lockDate, t.issued_at AS transactionDate, t.id AS transactionId
          FROM journal_lines jl
          JOIN journal_entries je ON jl.entry_id = je.id
          JOIN workspaces w ON je.workspace_id = w.id
+         LEFT JOIN transactions t ON je.transaction_id = t.id
          WHERE jl.id = ?`
       )
-      .get(lineId) as { workspaceId: string; voucherDate: string; lockDate: string | null } | undefined
-    if (row) this.assertNotLocked(row.lockDate, row.voucherDate)
+      .get(lineId) as { workspaceId: string; voucherDate: string; lockDate: string | null; transactionDate: string | null; transactionId: string | null } | undefined
+    if (!row) throw new Error("Không tìm thấy dòng định khoản.")
+    this.assertNotLocked(row.lockDate, row.voucherDate)
+    if (row.transactionId) this.assertNotLocked(row.lockDate, row.transactionDate)
+    if (Object.keys(patch).some((key) => !["debitAccount", "creditAccount", "amountVnd", "description"].includes(key))) throw new Error("Trường định khoản không hợp lệ.")
+    if (patch.amountVnd !== undefined && (!Number.isSafeInteger(patch.amountVnd) || patch.amountVnd <= 0)) throw new Error("Số tiền định khoản phải là số nguyên dương.")
     this.db.update(schema.journalLines).set(patch).where(eq(schema.journalLines.id, lineId)).run()
   }
 
@@ -2118,6 +2157,9 @@ export class TTaxService {
   }
 
   saveOpeningBalances(workspaceId: string, rows: OpeningBalanceRow[]) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    if (ws.lockDate) throw new Error("Không được sửa số dư đầu kỳ khi kỳ kế toán đã khóa.")
     const normalized = rows
       .map((r) => ({
         accountCode: String(r.accountCode || "").trim(),
@@ -2573,11 +2615,16 @@ export class TTaxService {
 
   addBankMatch(workspaceId: string, statementId: string, transactionId: string, allocatedAmountVnd?: number) {
     const txRow = this.db
-      .select({ id: schema.transactions.id, totalAmount: schema.transactions.totalAmount, convertedTotalVnd: schema.transactions.convertedTotalVnd })
+      .select({ id: schema.transactions.id, issuedAt: schema.transactions.issuedAt, totalAmount: schema.transactions.totalAmount, convertedTotalVnd: schema.transactions.convertedTotalVnd })
       .from(schema.transactions)
       .where(and(eq(schema.transactions.id, transactionId), eq(schema.transactions.workspaceId, workspaceId)))
       .get()
     if (!txRow) throw new Error("Không tìm thấy giao dịch để đối chiếu.")
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    const stmt = this.db.select().from(schema.bankStatements).where(and(eq(schema.bankStatements.id, statementId), eq(schema.bankStatements.workspaceId, workspaceId))).get()
+    if (!stmt || !ws) throw new Error("Không tìm thấy dòng sao kê trong workspace.")
+    this.assertNotLocked(ws.lockDate, stmt.txDate)
+    this.assertTransactionUnlocked(workspaceId, txRow.id, ws.lockDate, txRow.issuedAt)
     const alloc = Math.max(0, Math.round(allocatedAmountVnd ?? (txRow.convertedTotalVnd ?? txRow.totalAmount)))
 
     this.db.transaction((tx) => {
@@ -2617,6 +2664,14 @@ export class TTaxService {
   }
 
   removeBankMatch(workspaceId: string, statementId: string, transactionId?: string) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    const stmt = this.db.select().from(schema.bankStatements).where(and(eq(schema.bankStatements.id, statementId), eq(schema.bankStatements.workspaceId, workspaceId))).get()
+    if (!stmt || !ws) throw new Error("Không tìm thấy dòng sao kê trong workspace.")
+    this.assertNotLocked(ws.lockDate, stmt.txDate)
+    const matches = this.db.select({ id: schema.transactions.id, issuedAt: schema.transactions.issuedAt }).from(schema.bankStatementMatches)
+      .innerJoin(schema.transactions, eq(schema.bankStatementMatches.transactionId, schema.transactions.id))
+      .where(and(eq(schema.bankStatementMatches.workspaceId, workspaceId), eq(schema.bankStatementMatches.statementId, statementId))).all()
+    for (const match of matches) this.assertTransactionUnlocked(workspaceId, match.id, ws.lockDate, match.issuedAt)
     this.db.transaction((tx) => {
       if (transactionId) {
         tx.delete(schema.bankStatementMatches)
@@ -2807,8 +2862,15 @@ export class TTaxService {
     }
   }
 
-  private buildExportRows(workspaceId: string, filters: TransactionFilterParams = {}): ExportInvoiceRow[] {
-    const { rows } = this.listTransactions(workspaceId, { ...filters, limit: 50_000 })
+  private buildExportRows(workspaceId: string, filters: TransactionFilterParams = {}, includeAttachments = false): ExportInvoiceRow[] {
+    const firstPage = this.listTransactions(workspaceId, { ...filters, offset: 0, limit: 10000 })
+    const rows = firstPage.rows
+    while (rows.length < firstPage.total) {
+      const page = this.listTransactions(workspaceId, { ...filters, offset: rows.length, limit: 10000 })
+      if (!page.rows.length) throw new Error("Dữ liệu thay đổi khi xuất; vui lòng xuất lại.")
+      rows.push(...page.rows)
+    }
+    const fileMap = new Map(includeAttachments ? this.db.select().from(schema.files).where(eq(schema.files.workspaceId, workspaceId)).all().map((f) => [f.id, f]) : [])
     const cats = new Map(this.listCategories(workspaceId).map((c) => [c.code, c]))
     const projs = new Map(this.listProjects(workspaceId).map((p) => [p.code, p]))
     const entries = this.listJournalEntries(workspaceId)
@@ -2821,8 +2883,8 @@ export class TTaxService {
       const taxLine = je?.lines?.find((l) => l.debitAccount.startsWith("133") || l.creditAccount.startsWith("3331"))
       const fileIds = JSON.parse(tx.filesJson || "[]") as string[]
       const attachments: Array<{ filename: string; buffer: Buffer }> = []
-      for (const fid of fileIds) {
-        const f = this.db.select().from(schema.files).where(eq(schema.files.id, fid)).get()
+      for (const fid of includeAttachments ? fileIds : []) {
+        const f = fileMap.get(fid)
         if (f && this.vault.exists(f.relativePath)) {
           attachments.push({ filename: f.filename, buffer: this.vault.readFile(f.relativePath) })
         }
@@ -2866,7 +2928,7 @@ export class TTaxService {
   ) {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
     if (!ws) throw new Error("Workspace không tồn tại.")
-    const rows = this.buildExportRows(workspaceId, filters)
+    const rows = this.buildExportRows(workspaceId, filters, kind === "zip")
     const period = `${filters.dateFrom ?? "all"}_${filters.dateTo ?? "now"}`
 
     switch (kind) {
@@ -3067,7 +3129,8 @@ export class TTaxService {
       .where(eq(schema.counterparties.workspaceId, workspaceId))
       .all()
 
-    return runLedgerTaxAudit({ transactions: txs, counterparties: cps })
+    const threshold = this.getNonCashThresholdOverride(workspaceId)
+    return runLedgerTaxAudit({ transactions: txs, counterparties: cps, nonCashThresholdVnd: threshold })
   }
 
   getCashflowAnalytics(workspaceId: string, forecastMonthsCount = 6): CashflowAnalytics {
@@ -3261,7 +3324,7 @@ export class TTaxService {
 
     let updatedCount = 0
     for (const tx of txs) {
-      if (ws.lockDate && tx.issuedAt && tx.issuedAt <= ws.lockDate) continue
+      try { this.assertTransactionUnlocked(workspaceId, tx.id, ws.lockDate, tx.issuedAt) } catch { continue }
       const matched = matchSmartRule(rules, {
         direction: tx.direction,
         merchant: tx.merchant,
@@ -3383,6 +3446,9 @@ export class TTaxService {
       sourceTransactionId?: string
     }
   ): FixedAssetDTO {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    this.assertNotLocked(ws.lockDate, input.purchaseDate || new Date().toISOString().slice(0, 10))
     if (!input.name.trim()) throw new Error("Tên tài sản / CCDC không được để trống.")
     const cost = Math.max(0, Math.round(Number(input.originalCostVnd) || 0))
     const life = Math.max(1, Math.round(Number(input.usefulLifeMonths) || 12))
@@ -3407,7 +3473,7 @@ export class TTaxService {
         accumulatedDepreciationVnd: accDep,
         assetAccount: input.assetAccount?.trim() || (isCcdc ? "242" : "211"),
         depreciationAccount: input.depreciationAccount?.trim() || (isCcdc ? "242" : "214"),
-        expenseAccount: input.expenseAccount?.trim() || (isCcdc ? "6423" : "6424"),
+        expenseAccount: input.expenseAccount?.trim() || (ws.accountingRegime === "TT133_2016" ? "6422" : isCcdc ? "6423" : "6424"),
         department: input.department?.trim() || null,
         status,
         sourceTransactionId: input.sourceTransactionId || null
@@ -3419,6 +3485,11 @@ export class TTaxService {
   }
 
   deleteFixedAsset(workspaceId: string, id: string): boolean {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    const asset = this.db.select().from(schema.fixedAssets).where(and(eq(schema.fixedAssets.id, id), eq(schema.fixedAssets.workspaceId, workspaceId))).get()
+    if (!asset) return false
+    this.assertNotLocked(ws?.lockDate, asset.purchaseDate)
+    if (asset.lastDepreciatedPeriod) throw new Error("Tài sản đã trích khấu hao; cần xử lý bút toán trước khi xóa.")
     this.db
       .delete(schema.fixedAssets)
       .where(and(eq(schema.fixedAssets.id, id), eq(schema.fixedAssets.workspaceId, workspaceId)))
@@ -3430,7 +3501,7 @@ export class TTaxService {
     workspaceId: string,
     periodYm: string
   ): { postedCount: number; totalAmountVnd: number; voucherNo?: string } {
-    if (!/^\d{4}-\d{2}$/.test(periodYm)) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodYm)) {
       throw new Error("Kỳ trích khấu hao phải theo định dạng YYYY-MM (VD: 2026-11).")
     }
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
@@ -3446,7 +3517,7 @@ export class TTaxService {
         a.status === "active" &&
         a.remainingValueVnd > a.residualValueVnd &&
         a.purchaseDate.slice(0, 7) <= periodYm &&
-        a.lastDepreciatedPeriod !== periodYm
+        (!a.lastDepreciatedPeriod || a.lastDepreciatedPeriod < periodYm)
     )
     if (assets.length === 0) {
       return { postedCount: 0, totalAmountVnd: 0 }
@@ -3612,7 +3683,8 @@ export class TTaxService {
       workspace: ws as unknown as WorkspaceDTO,
       draft,
       providers,
-      question
+      question,
+      nonCashThresholdVnd: this.getNonCashThresholdOverride(workspaceId)
     })
   }
 
@@ -3678,6 +3750,7 @@ export class TTaxService {
     const aiOut = await runTTaxCopilot({
       workspace: ws as unknown as WorkspaceDTO,
       prompt: promptText,
+      nonCashThresholdVnd: this.getNonCashThresholdOverride(workspaceId),
       history: priorMsgs,
       providers,
       attachments: params.attachments,
@@ -3691,7 +3764,7 @@ export class TTaxService {
         getArApAging: async () => this.getArApAging(workspaceId),
         listFixedAssets: async () => this.listFixedAssets(workspaceId),
         listCounterparties: async () => this.listCounterparties(workspaceId) as unknown as Array<Record<string, unknown>>,
-        analyzeAttachment: async (att, preferredProv) => {
+        analyzeAttachment: async (att, preferredProv, signal) => {
           const rawB64 = att.base64.includes(",") ? att.base64.split(",")[1]! : att.base64
           const buf = Buffer.from(rawB64, "base64")
           // Archive the uploaded bill image into the Vault / Hộp thư AI so user can verify side-by-side or post immediately!
@@ -3703,7 +3776,8 @@ export class TTaxService {
           const savedFileId = ingested.createdFiles[0]?.id
           if (savedFileId) {
             const outcome = await this.analyzeFile(workspaceId, savedFileId, providers, undefined, {
-              preferredProvider: preferredProv
+              preferredProvider: preferredProv,
+              signal
             })
             return { outcome, savedFileId }
           }

@@ -1,11 +1,16 @@
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { safeAsciiFilename } from "@t-tax/core"
 
 export class VaultStorage {
-  constructor(private readonly rootDir: string) {
-    mkdirSync(this.rootDir, { recursive: true })
+  private readonly rootDir: string
+
+  constructor(rootDir: string) {
+    const root = resolve(rootDir)
+    if (existsSync(root) && lstatSync(root).isSymbolicLink()) throw new Error("Invalid vault root symlink")
+    mkdirSync(root, { recursive: true })
+    this.rootDir = realpathSync(root)
   }
 
   getRoot(): string {
@@ -25,40 +30,55 @@ export class VaultStorage {
     sha256: string
     sizeBytes: number
   } {
+    if (!params.workspaceId || /[\\/:\0]/.test(params.workspaceId) || [".", ".."].includes(params.workspaceId)) {
+      throw new Error("Invalid vault workspace identifier")
+    }
     const fileId = randomUUID()
     const asciiName = safeAsciiFilename(params.filename)
-    const monthFolder = (params.dateHint ?? new Date().toISOString()).slice(0, 7) || "undated"
-    const relDir = join(params.workspaceId, monthFolder)
-    const absDir = join(this.rootDir, relDir)
+    const monthFolder = (params.dateHint ?? new Date().toISOString()).slice(0, 7)
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(monthFolder)) throw new Error("Invalid vault date hint")
+    const relDir = `${params.workspaceId}/${monthFolder}`
+    const absDir = this.resolvePath(relDir)
     mkdirSync(absDir, { recursive: true })
 
-    const diskName = `${fileId.slice(0, 8)}_${asciiName}`
-    const relativePath = join(relDir, diskName).replace(/\\/g, "/")
-    const absolutePath = join(this.rootDir, relativePath)
-    writeFileSync(absolutePath, params.buffer)
+    const diskName = `${fileId}_${asciiName}`
+    const relativePath = `${relDir}/${diskName}`
+    const absolutePath = this.resolvePath(relativePath)
+    writeFileSync(absolutePath, params.buffer, { flag: "wx" })
 
     const sha256 = createHash("sha256").update(params.buffer).digest("hex")
-    return {
-      fileId,
-      asciiName,
-      relativePath,
-      absolutePath,
-      sha256,
-      sizeBytes: params.buffer.byteLength
-    }
+    return { fileId, asciiName, relativePath, absolutePath, sha256, sizeBytes: params.buffer.byteLength }
   }
 
   resolvePath(relativePath: string): string {
-    const abs = resolve(this.rootDir, relativePath)
-    if (!abs.startsWith(resolve(this.rootDir))) {
+    if (typeof relativePath !== "string" || !relativePath || /[\\:\0]/.test(relativePath) || isAbsolute(relativePath) || /^[A-Za-z]:/.test(relativePath)) {
       throw new Error("Invalid vault path traversal attempt")
+    }
+    const parts = relativePath.split("/")
+    if (parts.some((part) => !part || part === "." || part === "..")) throw new Error("Invalid vault path traversal attempt")
+    const abs = resolve(this.rootDir, relativePath)
+    const rel = relative(this.rootDir, abs)
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error("Invalid vault path traversal attempt")
+    }
+    if (lstatSync(this.rootDir).isSymbolicLink() || realpathSync(this.rootDir) !== this.rootDir) {
+      throw new Error("Invalid vault root symlink")
+    }
+    let current = this.rootDir
+    for (const part of parts) {
+      current = join(current, part)
+      try {
+        if (lstatSync(current).isSymbolicLink()) throw new Error("Invalid vault symlink path")
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+        break
+      }
     }
     return abs
   }
 
   readFile(relativePath: string): Buffer {
-    const abs = this.resolvePath(relativePath)
-    return readFileSync(abs)
+    return readFileSync(this.resolvePath(relativePath))
   }
 
   exists(relativePath: string): boolean {

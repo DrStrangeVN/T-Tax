@@ -17,7 +17,8 @@ export const DEFAULT_SETTINGS_SEED = [
     description: "WebP nhẹ cho Gemini/OpenAI; chọn PNG hoặc JPEG nếu chạy Ollama/LM Studio cục bộ",
     value: "webp"
   },
-  { code: "tax_non_cash_threshold_vnd", name: "Ngưỡng thanh toán không dùng tiền mặt (VND)", description: "", value: "20000000" },
+  { code: "tax_non_cash_threshold_vnd", name: "Ngưỡng thanh toán không dùng tiền mặt (VND)", description: "Để trống: tự động 20 triệu trước 01/07/2025, 5 triệu từ 01/07/2025 theo NĐ 181/2025/NĐ-CP.", value: "" },
+  { code: "tax_non_cash_threshold_override_enabled", name: "Dùng ngưỡng tùy chỉnh", description: "Chỉ bật khi chủ động cấu hình ngưỡng.", value: "false" },
   { code: "ui_theme", name: "Giao diện", description: "dark | light | system", value: "dark" },
   { code: "ui_glass_intensity", name: "Cường độ kính", description: "clear | balanced | solid", value: "balanced" },
   { code: "reduce_transparency", name: "Giảm độ trong suốt", description: "true | false", value: "false" }
