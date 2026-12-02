@@ -4,6 +4,7 @@ export default defineConfig({
   testDir: "test/e2e",
   timeout: 90_000,
   retries: 0,
+  workers: 1,
   reporter: [["list"]],
   use: {
     screenshot: "only-on-failure"

@@ -8,7 +8,10 @@ services:
     environment:
       - PORT=7331
       - TTAX_DATA_DIR=/app/data
-      - TTAX_SECRET=${TTAX_SECRET:-change-me-in-production-32-chars}
+      - TTAX_SECRET=${TTAX_SECRET:-}
+      - TTAX_WEB_TOKEN=${TTAX_WEB_TOKEN:-}
+      - TTAX_MCP_TOKEN=${TTAX_MCP_TOKEN:-}
+      - TTAX_MCP_ALLOW_REMOTE=${TTAX_MCP_ALLOW_REMOTE:-0}
     volumes:
       - ./data:/app/data
     restart: unless-stopped

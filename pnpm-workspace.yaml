@@ -16,3 +16,7 @@ minimumReleaseAgeExclude:
   - lucide-react@1.78.0
   - node-forge@1.4.4
   - recharts@3.11.1
+
+supportedArchitectures:
+  os: [current]
+  cpu: [arm64, x64]

@@ -1,6 +1,6 @@
 {
   "name": "t-tax-monorepo",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.9.1",
@@ -12,7 +12,7 @@
     "dev:web": "pnpm --filter @t-tax/web dev",
     "build": "pnpm -r build",
     "build:desktop": "pnpm --filter @t-tax/core build && pnpm --filter @t-tax/db build && pnpm --filter @t-tax/mcp build && pnpm --filter @t-tax/ui build && pnpm --filter @t-tax/desktop build",
-    "dist:mac": "pnpm build:desktop && pnpm --filter @t-tax/desktop dist:mac",
+    "dist:mac": "pnpm build:desktop && pnpm --filter @t-tax/desktop dist:mac && node scripts/verify-mac-native.mjs",
     "dist:win": "pnpm build:desktop && pnpm --filter @t-tax/desktop dist:win",
     "typecheck": "pnpm -r typecheck",
     "lint": "eslint packages apps test",

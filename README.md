@@ -92,3 +92,21 @@ docker compose up -d --build
 ## Bản quyền & Ghi nhận
 
 Phát hành theo giấy phép **MIT** ([LICENSE](LICENSE)). Xem [NOTICE](NOTICE) để biết chi tiết ghi nhận dự án gốc `vas3k/TaxHacker` và các chuẩn dữ liệu hóa đơn điện tử Việt Nam.
+
+
+## Nâng cấp 0.1.1
+
+- Backup v2 lưu toàn bộ 23 bảng thuộc workspace; hai bảng cache tỷ giá/pháp lý dùng chung không thuộc bản sao lưu workspace. Đọc được ZIP v1. Credential kết nối không đi vào ZIP; cấu hình lại kết nối sau khi phục hồi trên máy khác. Restore không ghi đè workspace đã khóa sổ và kiểm tra quan hệ/tệp trước khi commit.
+- Ngưỡng thanh toán không dùng tiền mặt tự động theo ngày chứng từ: trước 01/07/2025 là 20 triệu VND, từ ngày đó là 5 triệu VND. Trong Cài đặt → Công ty & Chế độ KT, để trống ngưỡng để tự động hoặc bấm Lưu ngưỡng để dùng giá trị tùy chỉnh.
+- Bộ chuyển đổi có PDF / Ảnh → Văn bản / Markdown: ưu tiên lớp chữ PDF, OCR những trang thiếu chữ qua nhà cung cấp AI đã cấu hình. Có sao chép, tải TXT/MD và hủy tác vụ. Kiểm tra lại số liệu OCR trước khi hạch toán.
+- Hộp thư chứng từ hỗ trợ J/K chuyển chứng từ, A duyệt, S tách dòng, R phân tích lại; phím chữ chỉ hoạt động ngoài ô nhập liệu.
+
+### Truy cập Web/Docker
+
+Đặt `TTAX_WEB_TOKEN` trong môi trường máy chủ hoặc `.env` của Docker Compose để yêu cầu đăng nhập. Token bảo vệ RPC, tài liệu gốc, mọi endpoint xuất báo cáo và backup. Trình duyệt dùng phiên HttpOnly 12 giờ; API dùng `Authorization: Bearer <token>`.
+
+`/mcp` dùng `TTAX_MCP_TOKEN`, hoặc dùng `TTAX_WEB_TOKEN` khi chưa cấu hình token MCP riêng. Mặc định chỉ chấp nhận Host localhost; triển khai qua hostname khác cần cấu hình rõ `TTAX_MCP_ALLOW_REMOTE=1`. API key AI chỉ hiển thị dấu che; lưu lại dấu che giữ nguyên khóa và nút Test dùng khóa phía máy chủ.
+
+`TTAX_SECRET` là tùy chọn; khi bỏ trống, Web tự sinh khóa mã hóa riêng trong volume dữ liệu với quyền 0600. Không có khóa mặc định dùng chung. Giữ tệp khóa cùng bản sao lưu bảo mật ở cấp máy chủ để giải mã credential hiện có.
+
+Web xuất Excel/ZIP trực tiếp qua tải tệp. In PDF bằng Chromium và đường dẫn tệp hệ thống cần Desktop; giao diện và RPC báo rõ giới hạn này.
