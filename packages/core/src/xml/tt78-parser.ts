@@ -1,4 +1,4 @@
-import { XMLParser } from "fast-xml-parser"
+import { XMLParser, XMLValidator } from "fast-xml-parser"
 import { Decimal } from "decimal.js"
 import type {
   LineItemDTO,
@@ -44,13 +44,13 @@ function getText(node: XmlNode | undefined, key: string): string | undefined {
   return s === "" ? undefined : s
 }
 
-function toNumber(raw: string | undefined, fallback = 0): number {
+function toNumber(raw: string | undefined, fallback = 0, precision = 0): number {
   if (!raw) return fallback
   const cleaned = raw.replace(/,/g, "").trim()
   if (!cleaned) return fallback
   try {
     const d = new Decimal(cleaned)
-    return d.isFinite() ? Math.round(d.toNumber()) : fallback
+    return d.isFinite() ? d.toDecimalPlaces(precision, Decimal.ROUND_HALF_UP).toNumber() : fallback
   } catch {
     return fallback
   }
@@ -120,20 +120,20 @@ function parseParty(node: XmlNode | undefined, isBuyer: boolean): PartyInfo {
   return party
 }
 
-function parseLineItem(node: XmlNode, fallbackIdx: number): LineItemDTO {
-  const preTax = toNumber(getText(node, "ThTien"), 0)
+function parseLineItem(node: XmlNode, fallbackIdx: number, precision = 0): LineItemDTO {
+  const preTax = toNumber(getText(node, "ThTien"), 0, precision)
   const vatAmountRaw = getText(node, "TThue")
   const tsuat = getText(node, "TSuat")
-  let vatAmount = vatAmountRaw ? toNumber(vatAmountRaw, 0) : undefined
+  let vatAmount = vatAmountRaw ? toNumber(vatAmountRaw, 0, precision) : undefined
 
   if (vatAmount === undefined && tsuat) {
     const rateMatch = tsuat.match(/^(\d+(?:\.\d+)?)%?$/)
     if (rateMatch && rateMatch[1]) {
-      vatAmount = new Decimal(preTax).mul(rateMatch[1]).div(100).toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber()
+      vatAmount = new Decimal(preTax).mul(rateMatch[1]).div(100).toDecimalPlaces(precision, Decimal.ROUND_HALF_UP).toNumber()
     }
   }
 
-  const discountAmount = toNumber(getText(node, "STCKhau"), 0)
+  const discountAmount = toNumber(getText(node, "STCKhau"), 0, precision)
   const amount = vatAmount !== undefined ? preTax + vatAmount : preTax
 
   return {
@@ -153,7 +153,7 @@ function parseLineItem(node: XmlNode, fallbackIdx: number): LineItemDTO {
   }
 }
 
-function parseVatBreakdown(ttoan: XmlNode | undefined): VatBreakdownEntry[] {
+function parseVatBreakdown(ttoan: XmlNode | undefined, precision = 0): VatBreakdownEntry[] {
   const wrapper = asNode(ttoan?.["THTTLTSuat"])
   const rawList = wrapper?.["LTSuat"]
   const arr = Array.isArray(rawList) ? rawList : rawList ? [rawList] : []
@@ -164,8 +164,8 @@ function parseVatBreakdown(ttoan: XmlNode | undefined): VatBreakdownEntry[] {
     if (!n) continue
     result.push({
       vatRate: getText(n, "TSuat") ?? "",
-      taxableAmount: toNumber(getText(n, "ThTien"), 0),
-      vatAmount: toNumber(getText(n, "TThue"), 0)
+      taxableAmount: toNumber(getText(n, "ThTien"), 0, precision),
+      vatAmount: toNumber(getText(n, "TThue"), 0, precision)
     })
   }
   return result
@@ -190,6 +190,7 @@ export function extractTT78Xml(rawXml: string): ParsedEInvoice {
     throw new Error("Tệp không phải định dạng XML hợp lệ.")
   }
 
+  if (/<!DOCTYPE|<!ENTITY/i.test(cleanedXml) || XMLValidator.validate(cleanedXml) !== true) throw new Error("XML không hợp lệ hoặc chứa DTD/entity không được hỗ trợ.")
   const parsed = asNode(parser.parse(cleanedXml))
   if (!parsed) {
     throw new Error("Không thể phân tích cấu trúc XML.")
@@ -213,27 +214,29 @@ export function extractTT78Xml(rawXml: string): ParsedEInvoice {
   const seller = parseParty(asNode(ndhdon["NBan"]), false)
   const buyer = parseParty(asNode(ndhdon["NMua"]), true)
 
+  const currencyCode = (getText(ttchung, "DVTTe") ?? "VND").toUpperCase()
+  const precision = currencyCode === "VND" ? 0 : 6
   const dshhdvu = asNode(ndhdon["DSHHDVu"])
   const rawItems = dshhdvu?.["HHDVu"]
   const itemNodes = Array.isArray(rawItems) ? rawItems : rawItems ? [rawItems] : []
   const items: LineItemDTO[] = itemNodes
     .map((entry) => asNode(entry))
     .filter((entry): entry is XmlNode => entry !== undefined)
-    .map((node, idx) => parseLineItem(node, idx + 1))
+    .map((node, idx) => parseLineItem(node, idx + 1, precision))
 
   const ttoan = asNode(ndhdon["TToan"])
-  const vatBreakdown = parseVatBreakdown(ttoan)
+  const vatBreakdown = parseVatBreakdown(ttoan, precision)
 
   const totalBeforeVat = toNumber(
     getText(ttoan, "TgTCThue"),
-    items.reduce((sum, it) => sum + (it.nature === 3 ? -it.preTaxAmount : it.preTaxAmount), 0)
+    items.reduce((sum, it) => sum + (it.nature === 3 ? -Math.abs(it.preTaxAmount) : it.nature === 2 || it.nature === 4 ? 0 : it.preTaxAmount), 0), precision
   )
-  const totalDiscount = toNumber(getText(ttoan, "TgCKTMai"), 0)
+  const totalDiscount = toNumber(getText(ttoan, "TgCKTMai"), 0, precision)
   const totalVat = toNumber(
     getText(ttoan, "TgTThue"),
-    vatBreakdown.reduce((sum, v) => sum + v.vatAmount, 0)
+    vatBreakdown.reduce((sum, v) => sum + v.vatAmount, 0), precision
   )
-  const totalPayable = toNumber(getText(ttoan, "TgTTTBSo"), totalBeforeVat + totalVat)
+  const totalPayable = toNumber(getText(ttoan, "TgTTTBSo"), totalBeforeVat + totalVat, precision)
 
   const mccqt = getText(hdon, "MCCQT") ?? getText(dlhdon, "MCCQT")
   const dsks = asNode(hdon["DSCKS"]) ?? asNode(dlhdon["DSCKS"])
@@ -267,7 +270,7 @@ export function extractTT78Xml(rawXml: string): ParsedEInvoice {
     invoiceNumber,
     issuedDate: normalizeDate(getText(ttchung, "NLap")),
     signedDate: normalizeDate(getText(asNode(dsks?.["NBan"]), "SigningTime")),
-    currencyCode: (getText(ttchung, "DVTTe") ?? "VND").toUpperCase(),
+    currencyCode,
     exchangeRate: toDecimalString(getText(ttchung, "TGia")) ?? "1",
     paymentMethod: getText(ttchung, "HTTToan"),
     mccqt,

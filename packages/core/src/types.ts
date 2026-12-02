@@ -199,8 +199,25 @@ export interface ParsedEInvoice {
   qrContent?: string
 }
 
+export interface XmlSignatureDetail {
+  index: number
+  role: "seller" | "tax_authority" | "other"
+  cryptographicValid: boolean
+  invoiceDataCovered: boolean
+  referenceUris: string[]
+  trustChainVerified: false
+  signerCn?: string
+  signerTaxCode?: string
+  signerIssuer?: string
+  validFrom?: string
+  validTo?: string
+  signingTime?: string
+  issues: string[]
+}
+
 export interface XmlSignatureVerification {
   status: "valid" | "invalid" | "unsigned" | "unverified_ca"
+  signatures?: XmlSignatureDetail[]
   sellerSigned: boolean
   taxAuthoritySigned: boolean
   digestMatched: boolean
@@ -216,6 +233,8 @@ export interface XmlSignatureVerification {
 
 export interface AuditIssue {
   code:
+    | "INVALID_DOCUMENT_DATE"
+    | "SIGNER_TAX_CODE_MISMATCH"
     | "LINE_ARITHMETIC_MISMATCH"
     | "SUBTOTAL_MISMATCH"
     | "TOTAL_PAYABLE_MISMATCH"

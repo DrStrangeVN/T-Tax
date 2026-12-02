@@ -24,3 +24,8 @@ export * from "./accounting/intelligence.js"
 export * from "./currency/fx-service.js"
 export * from "./email-sync/imap-sync.js"
 export * from "./gdt-portal/client.js"
+
+export * from "./accounting/non-cash-threshold.js"
+
+export * from "./ai/document-text.js"
+export * from "./ai/resilience.js"

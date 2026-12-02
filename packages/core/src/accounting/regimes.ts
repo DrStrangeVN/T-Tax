@@ -25,6 +25,9 @@ const CORE_VAS_ACCOUNTS: AccountDefinition[] = [
   { code: "1561", parentCode: "156", name: "Giá mua hàng hóa", nature: "debit" },
   { code: "211", name: "Tài sản cố định hữu hình", nature: "debit" },
   { code: "213", name: "Tài sản cố định vô hình", nature: "debit" },
+  { code: "214", name: "Hao mòn tài sản cố định", nature: "credit" },
+  { code: "2141", parentCode: "214", name: "Hao mòn TSCĐ hữu hình", nature: "credit" },
+  { code: "2143", parentCode: "214", name: "Hao mòn TSCĐ vô hình", nature: "credit" },
   { code: "242", name: "Chi phí trả trước", nature: "debit" },
   { code: "331", name: "Phải trả cho người bán", nature: "dual" },
   { code: "333", name: "Thuế và các khoản phải nộp Nhà nước", nature: "credit" },
@@ -47,6 +50,7 @@ const CORE_VAS_ACCOUNTS: AccountDefinition[] = [
   { code: "6421", parentCode: "642", name: "Chi phí nhân viên quản lý", nature: "debit" },
   { code: "6422", parentCode: "642", name: "Chi phí vật liệu quản lý", nature: "debit" },
   { code: "6423", parentCode: "642", name: "Chi phí đồ dùng văn phòng", nature: "debit" },
+  { code: "6424", parentCode: "642", name: "Chi phí khấu hao TSCĐ", nature: "debit" },
   { code: "6425", parentCode: "642", name: "Thuế, phí và lệ phí", nature: "debit" },
   { code: "6427", parentCode: "642", name: "Chi phí dịch vụ mua ngoài", nature: "debit" },
   { code: "6428", parentCode: "642", name: "Chi phí bằng tiền khác", nature: "debit" },
@@ -57,17 +61,22 @@ const CORE_VAS_ACCOUNTS: AccountDefinition[] = [
 ]
 
 const TT99_EXTRA: AccountDefinition[] = [
-  { code: "215", name: "Tài sản sinh học (TT 99/2025)", nature: "debit" },
+  { code: "215", name: "Tài sản sinh học", nature: "debit" },
+  { code: "2151", parentCode: "215", name: "Súc vật nuôi cho sản phẩm định kỳ", nature: "debit" },
+  { code: "2152", parentCode: "215", name: "Súc vật nuôi lấy sản phẩm một lần", nature: "debit" },
+  { code: "2153", parentCode: "215", name: "Cây trồng theo mùa vụ hoặc lấy sản phẩm một lần", nature: "debit" },
   { code: "332", name: "Phải trả cổ tức, lợi nhuận (TT 99/2025)", nature: "credit" },
   { code: "138", name: "Phải thu khác", nature: "dual" },
+  { code: "1383", parentCode: "138", name: "Thuế TTĐB của hàng nhập khẩu", nature: "debit" },
   { code: "229", name: "Dự phòng tổn thất tài sản", nature: "credit" }
 ]
 
 const TT133_ACCOUNTS: AccountDefinition[] = CORE_VAS_ACCOUNTS
-  .filter((a) => !a.code.startsWith("641"))
+  .filter((a) => !a.code.startsWith("641") && !a.code.startsWith("642"))
   .concat([
+    { code: "642", name: "Chi phí quản lý kinh doanh", nature: "debit" },
     { code: "6421", parentCode: "642", name: "Chi phí bán hàng (TT 133)", nature: "debit" },
-    { code: "6422", parentCode: "642", name: "Chi phí quản lý kinh doanh (TT 133)", nature: "debit" }
+    { code: "6422", parentCode: "642", name: "Chi phí quản lý doanh nghiệp (TT 133)", nature: "debit" }
   ])
 
 const HKD_ACCOUNTS: AccountDefinition[] = [
@@ -159,13 +168,17 @@ export const DEFAULT_VN_LEGAL_RULES: LegalRule[] = [
   {
     ruleKey: "vat_non_cash_threshold",
     title: "Ngưỡng chứng từ thanh toán không dùng tiền mặt",
-    documentRef: "Luật Thuế GTGT 48/2024/QH15 & NĐ hướng dẫn",
+    documentRef: "Điều 26 NĐ 181/2025/NĐ-CP; Điều 15 TT 219/2013/TT-BTC (trước 01/07/2025)",
     effectiveFrom: "2025-07-01",
     expiresAt: "2027-01-31",
     replacedBy: null,
     payload: {
-      thresholdVnd: 20_000_000,
-      note: "Có thể cấu hình lại theo ngưỡng thực tế của văn bản hướng dẫn hiệu lực hiện hành (ví dụ 5.000.000 hoặc 20.000.000 VND)."
+      thresholdVnd: 5_000_000,
+      previousThresholdVnd: 20_000_000,
+      transitionDate: "2025-07-01",
+      automaticByDocumentDate: true,
+      sourceUrl: "https://vanban.chinhphu.vn/?pageid=27160&docid=214336",
+      note: "Tự động theo ngày chứng từ. Chỉ cố định ngưỡng khi kế toán chủ động bật ghi đè trong Cài đặt."
     }
   },
   {

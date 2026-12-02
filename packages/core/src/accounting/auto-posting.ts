@@ -100,9 +100,12 @@ export function suggestJournalLines(input: AutoPostingInput): JournalLineSuggest
       CATEGORY_TO_DEBIT_ACCOUNT[input.categoryCode ?? "other"] ||
       "6428"
 
-    // Under TT133, 641 is merged into 6421
-    if (input.regime === "TT133_2016" && debitAcc === "641") {
-      debitAcc = "6421"
+    if (input.regime === "TT133_2016") {
+      if (debitAcc.startsWith("641")) debitAcc = "6421"
+      else if (debitAcc.startsWith("642")) {
+        // Built-in category mappings use TT200 subaccounts; TT133 has only selling/administration.
+        debitAcc = !input.counterpartyDefaultAccount && !input.categoryDefaultDebit ? "6422" : debitAcc === "6421" || debitAcc === "6422" ? debitAcc : "6422"
+      }
     }
 
     const baseAmt = vat > 0 ? preTax : total

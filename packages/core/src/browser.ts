@@ -7,3 +7,5 @@ export { REGIME_METADATA, HKD_TAX_SECTORS } from "./accounting/regimes.js"
 export { suggestJournalLines, verifyJournalBalance } from "./accounting/auto-posting.js"
 export type { GdtCaptchaChallenge, GdtInvoiceSummary } from "./gdt-portal/client.js"
 export type { OutgoingInvoiceTemplateData } from "./export/vn-exporters.js"
+
+export * from "./accounting/non-cash-threshold.js"

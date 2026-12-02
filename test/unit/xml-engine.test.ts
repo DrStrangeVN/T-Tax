@@ -137,7 +137,8 @@ describe("VN E-Invoice XML Engine (QĐ 1450/1510 & NĐ 70/2025)", () => {
     const validRes = verifyEInvoiceXmlSignature(signed)
     expect(validRes.signatureCryptographicValid).toBe(true)
     expect(validRes.signerTaxCode).toBe("0312345678")
-    expect(validRes.status).toBe("valid")
+    expect(validRes.status).toBe("unverified_ca")
+    expect(validRes.signatures?.[0]?.trustChainVerified).toBe(false)
 
     const tampered = signed.replace("22000000", "22000001")
     const badRes = verifyEInvoiceXmlSignature(tampered)

@@ -1,3 +1,4 @@
+import { isValidDocumentDate, resolveNonCashThresholdVnd } from "./non-cash-threshold.js"
 import type {
   AgingBucketSummary,
   ArApAgingReport,
@@ -170,7 +171,7 @@ export function runLedgerTaxAudit(params: {
     const vnd = txVnd(tx)
     const issued = tx.issuedAt ?? ""
     // Luật Thuế GTGT 48/2024/QH15 hiệu lực từ 01/07/2025: ngưỡng chứng từ thanh toán không dùng tiền mặt 5.000.000 đ (trước đó 20.000.000 đ)
-    const threshold = params.nonCashThresholdVnd ?? (issued >= "2025-07-01" ? 5_000_000 : 20_000_000)
+    const threshold = resolveNonCashThresholdVnd(issued, params.nonCashThresholdVnd)
 
     if (tx.direction === "input" && vnd >= threshold && isCashPayment(tx.paymentMethod)) {
       const vatRisk = Math.round(Number(tx.vatAmount ?? 0))
@@ -180,7 +181,7 @@ export function runLedgerTaxAudit(params: {
         code: "NON_CASH_THRESHOLD_VIOLATION",
         severity: "critical",
         title: `Thanh toán tiền mặt vượt ngưỡng ${threshold.toLocaleString("vi-VN")} đ`,
-        description: `HĐ ${tx.invoiceNumber || tx.name || tx.id} (${tx.merchant || "NCC"}) trị giá ${vnd.toLocaleString("vi-VN")} đ ghi nhận hình thức "${tx.paymentMethod}". Theo Luật GTGT 48/2024/QH15 & NĐ 181/2025, hóa đơn từ 5 triệu đồng trở lên cần chứng từ thanh toán không dùng tiền mặt để được khấu trừ VAT và tính chi phí được trừ TNDN.`,
+        description: `HĐ ${tx.invoiceNumber || tx.name || tx.id} (${tx.merchant || "NCC"}) trị giá ${vnd.toLocaleString("vi-VN")} đ ghi nhận hình thức "${tx.paymentMethod}". Theo Luật GTGT 48/2024/QH15 & NĐ 181/2025, ngưỡng khấu trừ VAT theo ngày chứng từ này là ${threshold.toLocaleString("vi-VN")} đ. Kiểm tra các trường hợp thanh toán đặc thù và hồ sơ trước khi kết luận.${isValidDocumentDate(issued) ? "" : " Ngày chứng từ thiếu/không hợp lệ; tạm dùng ngưỡng bảo thủ để rà soát, cần xác minh ngày gốc."}`,
         recommendation: "Kiểm tra lại ủy nhiệm chi ngân hàng; nếu thực tế đã chuyển khoản hãy cập nhật hình thức thanh toán và gắn khớp sao kê.",
         transactionIds: [tx.id],
         merchant: tx.merchant ?? undefined,

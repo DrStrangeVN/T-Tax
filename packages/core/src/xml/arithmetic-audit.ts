@@ -1,3 +1,4 @@
+import { isValidDocumentDate, resolveNonCashThresholdVnd } from "../accounting/non-cash-threshold.js"
 import { Decimal } from "decimal.js"
 import type { AuditIssue, ParsedEInvoice, XmlSignatureVerification } from "../types.js"
 
@@ -14,8 +15,8 @@ export function auditParsedEInvoice(invoice: ParsedEInvoice, opts: AuditOptions 
   arithmeticDiffVnd: number
   issues: AuditIssue[]
 } {
-  const tolerance = opts.toleranceVnd ?? 5
-  const nonCashThreshold = opts.nonCashThresholdVnd ?? 20_000_000
+  const tolerance = opts.toleranceVnd ?? (invoice.currencyCode === "VND" ? 5 : 0.01)
+  const nonCashThreshold = resolveNonCashThresholdVnd(invoice.issuedDate, opts.nonCashThresholdVnd)
   const issues: AuditIssue[] = []
 
   // 1. Check duplicate uniqueKey
@@ -35,7 +36,7 @@ export function auditParsedEInvoice(invoice: ParsedEInvoice, opts: AuditOptions 
         const expectedRaw = new Decimal(item.quantity)
           .mul(item.unitPrice)
           .sub(item.discountAmount ?? 0)
-        const expected = expectedRaw.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber()
+        const expected = expectedRaw.toDecimalPlaces(invoice.currencyCode === "VND" ? 0 : 2, Decimal.ROUND_HALF_UP).toNumber()
         const diff = Math.abs(expected - item.preTaxAmount)
         if (diff > tolerance && item.nature !== 3) {
           issues.push({
@@ -61,7 +62,10 @@ export function auditParsedEInvoice(invoice: ParsedEInvoice, opts: AuditOptions 
   }, 0)
 
   if (invoice.items.length > 0) {
-    const subtotalDiff = Math.abs(computedSubtotal - invoice.totals.totalBeforeVat)
+    // Header discount may already be reflected in net line amounts; apply it only once.
+    const hasDiscountLine = invoice.items.some((it) => it.nature === 3)
+    const discountedSubtotal = hasDiscountLine ? computedSubtotal : computedSubtotal - Math.abs(invoice.totals.totalDiscount)
+    const subtotalDiff = Math.min(Math.abs(computedSubtotal - invoice.totals.totalBeforeVat), Math.abs(discountedSubtotal - invoice.totals.totalBeforeVat))
     if (subtotalDiff > tolerance) {
       issues.push({
         code: "SUBTOTAL_MISMATCH",
@@ -75,7 +79,12 @@ export function auditParsedEInvoice(invoice: ParsedEInvoice, opts: AuditOptions 
   }
 
   // 4. Check TgTCThue + TgTThue - TgCKTMai? vs TgTTTBSo
+  const headerDiscountNotIncluded = invoice.totals.totalDiscount !== 0
+    && !invoice.items.some((it) => it.nature === 3)
+    && Math.abs(invoice.totals.totalBeforeVat - computedSubtotal) <= tolerance
+    && Math.abs(invoice.totals.totalPayable - (invoice.totals.totalBeforeVat + invoice.totals.totalVat - Math.abs(invoice.totals.totalDiscount))) <= tolerance
   const expectedPayable = invoice.totals.totalBeforeVat + invoice.totals.totalVat
+    - (headerDiscountNotIncluded ? Math.abs(invoice.totals.totalDiscount) : 0)
   const payableDiff = Math.abs(expectedPayable - invoice.totals.totalPayable)
   if (payableDiff > tolerance) {
     issues.push({
@@ -112,8 +121,11 @@ export function auditParsedEInvoice(invoice: ParsedEInvoice, opts: AuditOptions 
   }
 
   // 7. Non-cash payment threshold warning (Decree 70/2025 / VAT deduction threshold)
+  if (!isValidDocumentDate(invoice.issuedDate)) {
+    issues.push({ code: "INVALID_DOCUMENT_DATE", severity: "warning", field: "issuedDate", message: "Ngày chứng từ thiếu hoặc không hợp lệ; tạm dùng ngưỡng 5.000.000 đ để rà soát (trừ ghi đè chủ động). Hãy xác minh ngày gốc." })
+  }
   const pm = (invoice.paymentMethod ?? "").toLowerCase()
-  const isCash = pm.includes("tiền mặt") || pm === "tm" || pm === "cash"
+  const isCash = !/chuyển khoản|bank|card|\bck\b|thẻ/.test(pm) && (pm.includes("tiền mặt") || pm === "tm" || pm === "cash")
   const totalVnd =
     invoice.currencyCode === "VND"
       ? invoice.totals.totalPayable
@@ -142,6 +154,14 @@ export function auditParsedEInvoice(invoice: ParsedEInvoice, opts: AuditOptions 
         severity: "error",
         message: opts.signatureVerification.issues[0] ?? "Chữ ký số XML không hợp lệ."
       })
+    }
+  }
+
+  if (opts.signatureVerification) {
+    for (const detail of opts.signatureVerification.signatures ?? []) {
+      if (detail.role === "seller" && detail.signerTaxCode && invoice.seller.taxCode && detail.signerTaxCode.replace(/\D/g, "") !== invoice.seller.taxCode.replace(/\D/g, "")) {
+        issues.push({ code: "SIGNER_TAX_CODE_MISMATCH", severity: "warning", field: "sellerTaxCode", message: `MST chứng thư người bán (${detail.signerTaxCode}) khác MST hóa đơn (${invoice.seller.taxCode}). Kiểm tra ủy quyền ký.` })
+      }
     }
   }
 

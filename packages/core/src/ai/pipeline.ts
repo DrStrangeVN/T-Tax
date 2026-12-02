@@ -1,3 +1,4 @@
+import { throwIfAborted } from "./resilience.js"
 import JSZip from "jszip"
 import { createHash } from "node:crypto"
 import { extractTT78Xml } from "../xml/tt78-parser.js"
@@ -178,7 +179,10 @@ export async function analyzeDocumentHybrid(params: {
   nonCashThresholdVnd?: number
   preferredProvider?: import("../types.js").LLMProviderType
   onRateLimit?: () => void
+  signal?: AbortSignal
+  timeoutMs?: number
 }): Promise<DocumentAnalysisOutcome> {
+  throwIfAborted(params.signal)
   const isXml =
     params.filename.toLowerCase().endsWith(".xml") ||
     params.mimetype.includes("xml")
@@ -189,7 +193,7 @@ export async function analyzeDocumentHybrid(params: {
   if (isXml) {
     const rawXml = params.buffer.toString("utf8")
     const parsed = extractTT78Xml(rawXml)
-    const sig = verifyEInvoiceXmlSignature(rawXml)
+    const sig = verifyEInvoiceXmlSignature(rawXml, { sellerTaxCode: parsed.seller.taxCode })
     const audit = auditParsedEInvoice(parsed, {
       existingUniqueKeys: params.existingUniqueKeys,
       nonCashThresholdVnd: params.nonCashThresholdVnd,
@@ -296,6 +300,7 @@ export async function analyzeDocumentHybrid(params: {
     const inspected = await inspectAndRenderPdf(params.buffer, {
       maxPages: 4,
       format: effectiveFormat,
+      signal: params.signal,
       renderImages: true
     })
     pdfTextContext = inspected.extractedText || undefined
@@ -310,6 +315,7 @@ export async function analyzeDocumentHybrid(params: {
     }
   } else {
     const normalized = await normalizeImageForLLM(params.buffer, effectiveFormat, effectiveMaxDim, {
+      signal: params.signal,
       autoOrient: true,
       enhanceHandwriting: true
     })
@@ -351,14 +357,17 @@ export async function analyzeDocumentHybrid(params: {
         schema: prefersLocalCompact || prefersMuseJpeg ? undefined : schema,
         attachments,
         textContext: pdfTextContext,
+        signal: params.signal,
+        timeoutMs: params.timeoutMs,
         onRateLimit: params.onRateLimit
       })
       rawOutput = llmRes.output
       tokensUsed = llmRes.tokensUsed
       providerUsed = `${llmRes.provider}:${llmRes.model}${llmRes.backupUsed ? " (backup)" : ""}`
     } catch (llmErr) {
+      throwIfAborted(params.signal)
       // TIER 3 fallback: if all VLM providers fail and we have an image or PDF text, try local offline OCR!
-      const ocrText = pdfTextContext || (attachments[0] ? await runLocalTesseractOcr(attachments[0].buffer) : "")
+      const ocrText = pdfTextContext || (attachments[0] ? await runLocalTesseractOcr(attachments[0].buffer, params.signal) : "")
       if (!ocrText || ocrText.trim().length < 15) {
         throw llmErr
       }
@@ -368,7 +377,7 @@ export async function analyzeDocumentHybrid(params: {
     }
   } else {
     // TIER 3: Zero-API-key offline fallback via local Tesseract OCR (`vie+eng`)
-    const ocrText = pdfTextContext || (attachments[0] ? await runLocalTesseractOcr(attachments[0].buffer) : "")
+    const ocrText = pdfTextContext || (attachments[0] ? await runLocalTesseractOcr(attachments[0].buffer, params.signal) : "")
     if (!ocrText || ocrText.trim().length < 10) {
       throw new Error("Chưa cấu hình AI Provider (Gemini/OpenAI/Ollama) và không có kết quả OCR cục bộ.")
     }
@@ -377,6 +386,7 @@ export async function analyzeDocumentHybrid(params: {
     providerUsed = "local:tesseract-vie"
   }
 
+  throwIfAborted(params.signal)
   const reconciled = reconcileHandwrittenBill(rawOutput, {
     filename: params.filename,
     method,

@@ -1,3 +1,4 @@
+import { delimitUntrustedDocument, retryAi, throwIfAborted, UNTRUSTED_DOCUMENT_POLICY, withAiDeadline } from "./resilience.js"
 import { generateText, Output, type LanguageModel } from "ai"
 import { createOpenAI } from "@ai-sdk/openai"
 import { createGoogleGenerativeAI } from "@ai-sdk/google"
@@ -238,28 +239,33 @@ export async function discoverLocalOllamaModels(
 }
 
 async function callOllamaNativeVisionJson(params: {
+  signal?: AbortSignal
+  maxOutputTokens?: number
   ollamaRoot: string
   model: string
   prompt: string
   attachments?: LLMAttachment[]
   textContext?: string
 }): Promise<{ output: Record<string, unknown>; tokensUsed: number }> {
-  const userText = params.textContext ? `${params.prompt}\n\nDOCUMENT TEXT:\n${params.textContext}` : params.prompt
+  const userText = params.textContext ? `${params.prompt}\n\n${delimitUntrustedDocument(params.textContext)}` : params.prompt
   const images = (params.attachments ?? []).map((att) => att.buffer.toString("base64"))
 
   const res = await fetch(`${params.ollamaRoot}/api/chat`, {
+    signal: params.signal,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       model: params.model,
       stream: false,
       format: "json",
+      think: false,
       options: {
         temperature: 0,
-        num_predict: 2048,
+        num_predict: params.maxOutputTokens ?? 2048,
         repeat_penalty: 1.12
       },
       messages: [
+        { role: "system", content: UNTRUSTED_DOCUMENT_POLICY },
         {
           role: "user",
           content: userText,
@@ -432,6 +438,7 @@ export async function callMuse2ApiChat(params: {
     attachments?: LLMAttachment[]
   }>
   timeoutMs?: number
+  signal?: AbortSignal
 }): Promise<{ text: string; model: string; tokensUsed: number }> {
   const v1Base = normalizeMuseBaseUrl(params.baseUrl)
   const model = (params.model || "muse-spark").trim()
@@ -465,13 +472,11 @@ export async function callMuse2ApiChat(params: {
     headers.Authorization = `Bearer ${params.apiKey.trim()}`
   }
 
-  const ac = new AbortController()
-  const tm = setTimeout(() => ac.abort(), timeoutMs)
-  try {
+  return withAiDeadline(async (signal) => {
     const res = await fetch(`${v1Base}/chat/completions`, {
       method: "POST",
       headers,
-      signal: ac.signal,
+      signal,
       body: JSON.stringify({
         model,
         stream: false,
@@ -507,31 +512,26 @@ export async function callMuse2ApiChat(params: {
       model: typeof data?.model === "string" ? data.model : model,
       tokensUsed
     }
-  } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
-      throw new Error(`Muse2API quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`)
-    }
-    throw err
-  } finally {
-    clearTimeout(tm)
-  }
+  }, { signal: params.signal, timeoutMs })
 }
 
 async function callMuse2ApiVisionJson(params: {
   config: LLMProviderConfig
+  signal?: AbortSignal
   prompt: string
   attachments?: LLMAttachment[]
   textContext?: string
 }): Promise<{ output: Record<string, unknown>; tokensUsed: number }> {
   const userText = params.textContext
-    ? `${params.prompt}\n\nDOCUMENT TEXT:\n${params.textContext}\n\nCHỈ trả về đúng 1 JSON object hợp lệ (không giải thích thêm).`
+    ? `${params.prompt}\n\n${delimitUntrustedDocument(params.textContext)}\n\nCHỈ trả về đúng 1 JSON object hợp lệ (không giải thích thêm).`
     : `${params.prompt}\n\nCHỈ trả về đúng 1 JSON object hợp lệ (không giải thích thêm).`
 
   const first = await callMuse2ApiChat({
     baseUrl: params.config.baseUrl,
     apiKey: params.config.apiKey,
     model: params.config.model || "muse-spark",
-    messages: [{ role: "user", content: userText, attachments: params.attachments }],
+    signal: params.signal,
+    messages: [{ role: "system", content: UNTRUSTED_DOCUMENT_POLICY }, { role: "user", content: userText, attachments: params.attachments }],
     timeoutMs: 210_000
   })
 
@@ -546,12 +546,14 @@ async function callMuse2ApiVisionJson(params: {
       baseUrl: params.config.baseUrl,
       apiKey: params.config.apiKey,
       model: params.config.model || "muse-spark",
+      signal: params.signal,
       messages: [
+        { role: "system", content: UNTRUSTED_DOCUMENT_POLICY },
         {
           role: "user",
           content:
             "Chuyển toàn bộ thông tin hóa đơn sau sang ĐÚNG 1 JSON object duy nhất gồm các trường: documentKind, name, merchant, merchantTaxCode, issuedAt (YYYY-MM-DD), invoiceSymbol, invoiceNumber, currencyCode, preTaxAmount, vatAmount, total, amountInWords, paymentMethod, categoryCode, items ([{name, quantity, unitPrice, amount}]). Không viết thêm bất kỳ chữ nào ngoài JSON:\n\n" +
-            first.text.slice(0, 6000)
+            delimitUntrustedDocument(first.text.slice(0, 6000))
         }
       ],
       timeoutMs: 90_000
@@ -617,6 +619,7 @@ export async function testProviderVisionSupport(config: LLMProviderConfig): Prom
     if (ollamaRoot) {
       const res = await fetch(`${ollamaRoot}/api/chat`, {
         method: "POST",
+        signal: AbortSignal.timeout(15_000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: config.model,
@@ -637,6 +640,8 @@ export async function testProviderVisionSupport(config: LLMProviderConfig): Prom
     const model = createLanguageModel(config)
     const { text } = await generateText({
       model,
+      abortSignal: AbortSignal.timeout(30_000),
+      maxRetries: 0,
       temperature: 0,
       messages: [
         {
@@ -702,21 +707,28 @@ export async function requestFlexibleJsonWithFallback(
     attachments?: LLMAttachment[]
     textContext?: string
     onRateLimit?: () => void
+    signal?: AbortSignal
+    timeoutMs?: number
+    maxRetries?: number
+    acceptTextExtraction?: boolean
+    maxOutputTokens?: number
   }
 ): Promise<{ output: Record<string, unknown>; provider: LLMProviderType; model: string; tokensUsed: number; backupUsed?: boolean }> {
   let lastError = "Chưa cấu hình nhà cung cấp AI hợp lệ."
   const usable = providers.filter(isProviderUsable)
-  let weakCandidate: { output: Record<string, unknown>; provider: LLMProviderType; model: string; tokensUsed: number } | null = null
 
+  const errors: string[] = []
+  throwIfAborted(params.signal)
   for (let i = 0; i < usable.length; i++) {
     const cfg = usable[i]!
-    const hasBackupAfter = i < usable.length - 1
     try {
+      const res = await retryAi(() => withAiDeadline(async (signal) => {
       let res: { output: Record<string, unknown>; tokensUsed: number }
 
       if (cfg.provider === "muse2api") {
         res = await callMuse2ApiVisionJson({
           config: cfg,
+          signal,
           prompt: params.prompt,
           attachments: params.attachments,
           textContext: params.textContext
@@ -724,6 +736,8 @@ export async function requestFlexibleJsonWithFallback(
       } else if (cfg.provider === "openai_compatible" && resolveOllamaRootUrl(cfg.baseUrl)) {
         // Fast, rock-solid native Ollama /api/chat path (avoids OpenAI-compat schema drop & repeat loops)
         res = await callOllamaNativeVisionJson({
+          signal,
+          maxOutputTokens: params.maxOutputTokens,
           ollamaRoot: resolveOllamaRootUrl(cfg.baseUrl)!,
           model: cfg.model,
           prompt: params.prompt,
@@ -735,7 +749,7 @@ export async function requestFlexibleJsonWithFallback(
         const content: Array<
           | { type: "text"; text: string }
           | { type: "file"; data: Buffer; mediaType: string }
-        > = [{ type: "text", text: params.textContext ? `${params.prompt}\n\nDOCUMENT TEXT:\n${params.textContext}` : params.prompt }]
+        > = [{ type: "text", text: params.textContext ? `${params.prompt}\n\n${delimitUntrustedDocument(params.textContext)}` : params.prompt }]
 
         for (const att of params.attachments ?? []) {
           content.push({
@@ -750,6 +764,10 @@ export async function requestFlexibleJsonWithFallback(
           try {
             const result = await generateText({
               model,
+              abortSignal: signal,
+              maxRetries: 0,
+              maxOutputTokens: params.maxOutputTokens,
+              system: UNTRUSTED_DOCUMENT_POLICY,
               temperature: 0,
               output: Output.object({ schema: params.schema }),
               messages: [{ role: "user", content }]
@@ -759,6 +777,7 @@ export async function requestFlexibleJsonWithFallback(
               tokensUsed: (result.usage?.inputTokens ?? 0) + (result.usage?.outputTokens ?? 0)
             }
           } catch (strictErr) {
+            if (signal.aborted) throw strictErr
             const sMsg = strictErr instanceof Error ? strictErr.message : String(strictErr)
             if (sMsg.includes("401") || sMsg.includes("403") || sMsg.includes("429") || sMsg.includes("ECONNREFUSED")) {
               throw strictErr
@@ -771,6 +790,10 @@ export async function requestFlexibleJsonWithFallback(
         } else {
           const rawRes = await generateText({
             model,
+            abortSignal: signal,
+            maxRetries: 0,
+            maxOutputTokens: params.maxOutputTokens,
+            system: UNTRUSTED_DOCUMENT_POLICY,
             temperature: 0,
             messages: [{ role: "user", content }]
           })
@@ -781,15 +804,11 @@ export async function requestFlexibleJsonWithFallback(
         }
       }
 
-      // If local model returned an empty/broken extraction and we have a backup provider (like Muse2API), escalate!
-      if (hasBackupAfter && cfg.provider === "openai_compatible" && isWeakExtraction(res.output)) {
-        weakCandidate = {
-          output: res.output,
-          provider: cfg.provider,
-          model: cfg.model,
-          tokensUsed: res.tokensUsed
-        }
-        continue
+      return res
+      }, { signal: params.signal, timeoutMs: params.timeoutMs }), { signal: params.signal, maxRetries: params.maxRetries })
+
+      if (!params.acceptTextExtraction && isWeakExtraction(res.output)) {
+        throw new Error("AI không đọc được tổng tiền, nhà cung cấp hoặc dòng hàng; không dùng kết quả rỗng để ghi sổ.")
       }
 
       return {
@@ -800,19 +819,18 @@ export async function requestFlexibleJsonWithFallback(
         backupUsed: i > 0
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
+      throwIfAborted(params.signal)
+      const rawMessage = err instanceof Error ? err.message : String(err)
+      const msg = cfg.apiKey ? rawMessage.split(cfg.apiKey).join("[redacted]") : rawMessage
       if (msg.includes("429") || msg.toLowerCase().includes("rate limit")) {
         params.onRateLimit?.()
       }
       lastError = `[${cfg.provider}/${cfg.model}] ${msg}`
+      errors.push(lastError)
     }
   }
 
-  if (weakCandidate) {
-    return weakCandidate
-  }
-
-  throw new Error(lastError)
+  throw new Error(errors.length ? errors.join("; ") : lastError)
 }
 
 export async function requestStructuredWithFallback<T>(
@@ -823,6 +841,11 @@ export async function requestStructuredWithFallback<T>(
     attachments?: LLMAttachment[]
     textContext?: string
     onRateLimit?: () => void
+    signal?: AbortSignal
+    timeoutMs?: number
+    maxRetries?: number
+    acceptTextExtraction?: boolean
+    maxOutputTokens?: number
   }
 ): Promise<{ output: T; provider: LLMProviderType; model: string; tokensUsed: number }> {
   const res = await requestFlexibleJsonWithFallback(providers, {
@@ -830,7 +853,8 @@ export async function requestStructuredWithFallback<T>(
     schema: params.schema as unknown as z.ZodType<Record<string, unknown>>,
     attachments: params.attachments,
     textContext: params.textContext,
-    onRateLimit: params.onRateLimit
+    onRateLimit: params.onRateLimit,
+    signal: params.signal, timeoutMs: params.timeoutMs, maxRetries: params.maxRetries
   })
   return {
     output: res.output as unknown as T,

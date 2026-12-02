@@ -1,3 +1,4 @@
+import { throwIfAborted } from "./resilience.js"
 import sharp from "sharp"
 import { createCanvas, type Canvas, type SKRSContext2D } from "@napi-rs/canvas"
 import { execFile } from "node:child_process"
@@ -21,6 +22,7 @@ export interface PdfInspectionResult {
   extractedText: string
   hasRichTextLayer: boolean
   pages: RenderedPage[]
+  pageTexts: string[]
 }
 
 export interface NormalizedImageResult {
@@ -49,7 +51,8 @@ class NodeCanvasFactory {
  * Uses local Tesseract OSD (`--psm 0`) to detect 90° / 180° / 270° rotated phone photos
  * that lack EXIF orientation tags. Returns 0 silently if Tesseract is unavailable or uncertain.
  */
-export async function detectImageOrientationDeg(buffer: Buffer): Promise<number> {
+export async function detectImageOrientationDeg(buffer: Buffer, signal?: AbortSignal): Promise<number> {
+  throwIfAborted(signal)
   let dir: string | null = null
   try {
     const meta = await sharp(buffer, { failOn: "none" }).metadata()
@@ -68,6 +71,7 @@ export async function detectImageOrientationDeg(buffer: Buffer): Promise<number>
     await writeFile(imgPath, probeBuf)
 
     const { stdout, stderr } = await execFileAsync("tesseract", [imgPath, "stdout", "--psm", "0"], {
+      signal,
       timeout: 6000,
       maxBuffer: 1024 * 512
     })
@@ -83,6 +87,7 @@ export async function detectImageOrientationDeg(buffer: Buffer): Promise<number>
     }
     return 0
   } catch {
+    throwIfAborted(signal)
     return 0
   } finally {
     if (dir) {
@@ -95,7 +100,8 @@ export async function detectImageOrientationDeg(buffer: Buffer): Promise<number>
  * Runs local offline Tesseract OCR (`vie+eng`, falling back to `eng`) on an image buffer.
  * Returns empty string silently if Tesseract CLI is not installed on the host.
  */
-export async function runLocalTesseractOcr(buffer: Buffer): Promise<string> {
+export async function runLocalTesseractOcr(buffer: Buffer, signal?: AbortSignal): Promise<string> {
+  throwIfAborted(signal)
   let dir: string | null = null
   try {
     const cleanBuf = await sharp(buffer, { failOn: "none" })
@@ -113,18 +119,22 @@ export async function runLocalTesseractOcr(buffer: Buffer): Promise<string> {
 
     try {
       const { stdout } = await execFileAsync("tesseract", [imgPath, "stdout", "-l", "vie+eng", "--psm", "6"], {
+        signal,
         timeout: 15000,
         maxBuffer: 1024 * 1024 * 4
       })
       return stdout.trim()
     } catch {
+      throwIfAborted(signal)
       const { stdout } = await execFileAsync("tesseract", [imgPath, "stdout", "-l", "eng", "--psm", "6"], {
+        signal,
         timeout: 15000,
         maxBuffer: 1024 * 1024 * 4
       })
       return stdout.trim()
     }
   } catch {
+    throwIfAborted(signal)
     return ""
   } finally {
     if (dir) {
@@ -137,9 +147,11 @@ export async function normalizeImageForLLM(
   buffer: Buffer,
   format: AttachmentImageFormat = "webp",
   maxDimension = 1800,
-  options: { autoOrient?: boolean; enhanceHandwriting?: boolean } = {}
+  options: { autoOrient?: boolean; enhanceHandwriting?: boolean; signal?: AbortSignal } = {}
 ): Promise<NormalizedImageResult> {
-  const rotatedDeg = options.autoOrient ? await detectImageOrientationDeg(buffer) : 0
+  throwIfAborted(options.signal)
+  const rotatedDeg = options.autoOrient ? await detectImageOrientationDeg(buffer, options.signal) : 0
+  throwIfAborted(options.signal)
 
   let img = sharp(buffer, { failOn: "none" }).rotate()
   if (rotatedDeg !== 0) {
@@ -167,70 +179,63 @@ export async function normalizeImageForLLM(
  */
 export async function inspectAndRenderPdf(
   pdfBuffer: Buffer,
-  options: { maxPages?: number; format?: AttachmentImageFormat; renderImages?: boolean } = {}
+  options: { maxPages?: number; format?: AttachmentImageFormat; renderImages?: boolean; pageNumbers?: number[]; signal?: AbortSignal } = {}
 ): Promise<PdfInspectionResult> {
-  const maxPages = options.maxPages ?? 4
+  throwIfAborted(options.signal)
+  const maxPages = Math.max(1, options.maxPages ?? 4)
   const format = options.format ?? "webp"
-  const renderImages = options.renderImages ?? true
-
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs")
-  const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdfBuffer),
-    useSystemFonts: true,
-    disableFontFace: true,
-    CanvasFactory: NodeCanvasFactory,
-    verbosity: 0
-  })
-
-  const doc = await loadingTask.promise
-  const pageCount = doc.numPages
-  const limit = Math.min(pageCount, maxPages)
-  const textChunks: string[] = []
+  throwIfAborted(options.signal)
+  const loadingTask = pdfjs.getDocument({ data: new Uint8Array(pdfBuffer), useSystemFonts: true, disableFontFace: true, CanvasFactory: NodeCanvasFactory, verbosity: 0 })
+  const abort = () => { void loadingTask.destroy().catch(() => {}) }
+  options.signal?.addEventListener("abort", abort, { once: true })
   const pages: RenderedPage[] = []
-  const canvasFactory = new NodeCanvasFactory()
-
-  for (let p = 1; p <= limit; p++) {
-    const page = await doc.getPage(p)
-    const content = await page.getTextContent()
-    const pageText = content.items
-      .map((item) => ("str" in item ? item.str : ""))
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
-    if (pageText) textChunks.push(pageText)
-
-    if (renderImages) {
-      const viewport = page.getViewport({ scale: 2.0 })
-      const { canvas, context } = canvasFactory.create(viewport.width, viewport.height)
-      // White page background so dark/transparent PDFs stay legible
-      context.fillStyle = "#ffffff"
-      context.fillRect(0, 0, canvas.width, canvas.height)
-      await page.render({
-        canvas: canvas as unknown as HTMLCanvasElement,
-        canvasContext: context as unknown as CanvasRenderingContext2D,
-        viewport
-      }).promise
-
-      const pngBuf = canvas.toBuffer("image/png")
-      const normalized = await normalizeImageForLLM(pngBuf, format)
-      pages.push({
-        pageIndex: p,
-        mediaType: normalized.mediaType,
-        buffer: normalized.buffer
-      })
-      canvasFactory.destroy({ canvas, context })
+  const pageTexts: string[] = []
+  const factory = new NodeCanvasFactory()
+  try {
+    const doc = await loadingTask.promise
+    const selected = options.pageNumbers ?? Array.from({ length: Math.min(doc.numPages, maxPages) }, (_, i) => i + 1)
+    for (const p of selected) {
+      throwIfAborted(options.signal)
+      if (p < 1 || p > doc.numPages) throw new Error(`Trang PDF không tồn tại: ${p}.`)
+      const page = await doc.getPage(p)
+      try {
+        const content = await page.getTextContent()
+        let previousY: number | undefined
+        let pageText = ""
+        for (const item of content.items) {
+          if (!("str" in item)) continue
+          const y = item.transform[5] as number
+          if (previousY !== undefined && Math.abs(y - previousY) > 2 && !pageText.endsWith("\n")) pageText += "\n"
+          pageText += item.str + (item.hasEOL ? "\n" : " ")
+          previousY = y
+        }
+        pageTexts.push(pageText.replace(/[ \t]+\n/g, "\n").trim())
+        if (options.renderImages ?? true) {
+          const initial = page.getViewport({ scale: 1 })
+          const viewport = page.getViewport({ scale: Math.min(2, 2400 / Math.max(initial.width, initial.height)) })
+          const surface = factory.create(viewport.width, viewport.height)
+          try {
+            surface.context.fillStyle = "#ffffff"
+            surface.context.fillRect(0, 0, surface.canvas.width, surface.canvas.height)
+            const render = page.render({ canvas: surface.canvas as unknown as HTMLCanvasElement, canvasContext: surface.context as unknown as CanvasRenderingContext2D, viewport })
+            const cancelRender = () => render.cancel()
+            options.signal?.addEventListener("abort", cancelRender, { once: true })
+            try { await render.promise } finally { options.signal?.removeEventListener("abort", cancelRender) }
+            throwIfAborted(options.signal)
+            const normalized = await normalizeImageForLLM(surface.canvas.toBuffer("image/png"), format, 1800, { signal: options.signal })
+            pages.push({ pageIndex: p, mediaType: normalized.mediaType, buffer: normalized.buffer })
+          } finally { factory.destroy(surface) }
+        }
+      } finally { page.cleanup() }
     }
-  }
-
-  await doc.destroy()
-
-  const extractedText = textChunks.join("\n").trim()
-  const hasRichTextLayer = extractedText.length >= 120
-
-  return {
-    pageCount,
-    extractedText,
-    hasRichTextLayer,
-    pages
+    const extractedText = pageTexts.join("\n\n").trim()
+    return { pageCount: doc.numPages, extractedText, hasRichTextLayer: extractedText.length >= 120, pages, pageTexts }
+  } catch (error) {
+    throwIfAborted(options.signal)
+    throw error
+  } finally {
+    options.signal?.removeEventListener("abort", abort)
+    await loadingTask.destroy().catch(() => {})
   }
 }

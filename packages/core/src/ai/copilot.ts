@@ -1,3 +1,5 @@
+import { resolveNonCashThresholdVnd, isValidDocumentDate } from "../accounting/non-cash-threshold.js"
+import { delimitUntrustedDocument, throwIfAborted, UNTRUSTED_DOCUMENT_POLICY, withAiDeadline } from "./resilience.js"
 import { generateText, stepCountIs, tool, type ToolSet } from "ai"
 import { z } from "zod"
 import { callMuse2ApiChat, createLanguageModel, isProviderUsable } from "./providers.js"
@@ -36,7 +38,8 @@ export interface CopilotToolBackend {
   listCounterparties: () => Promise<Array<Record<string, unknown>>>
   analyzeAttachment?: (
     att: CopilotAttachmentInput,
-    preferredProvider?: LLMProviderType
+    preferredProvider?: LLMProviderType,
+    signal?: AbortSignal
   ) => Promise<{ outcome: DocumentAnalysisOutcome; savedFileId?: string }>
   externalMcpTools?: CopilotExternalToolDef[]
 }
@@ -115,12 +118,14 @@ function formatBillExtractionMarkdown(draft: CopilotExtractedBillDraft, provider
 
 export function buildDeterministicBillAdvice(
   workspace: WorkspaceDTO,
-  draft: CopilotExtractedBillDraft
+  draft: CopilotExtractedBillDraft,
+  options: { nonCashThresholdVnd?: number } = {}
 ): string {
   const isHandwritten = draft.documentKind === "handwritten_bill" || draft.documentKind === "printed_receipt"
-  const isCashOver5m =
+  const nonCashThreshold = resolveNonCashThresholdVnd(draft.issuedAt, options.nonCashThresholdVnd)
+  const isCashOverThreshold =
     (draft.currencyCode || "VND") === "VND" &&
-    draft.totalAmount >= 5_000_000 &&
+    draft.totalAmount >= nonCashThreshold &&
     (!draft.paymentMethod || /tien mat|tiền mặt|cash/i.test(draft.paymentMethod))
 
   const lines: string[] = [
@@ -136,9 +141,10 @@ export function buildDeterministicBillAdvice(
       `- **Chi phí được trừ TNDN (NĐ 70/2025 & TT 78/96):** Nếu mua hàng/dịch vụ của cá nhân/hộ kinh doanh không xuất HĐĐT, cần lập **Bảng kê thu mua hàng hóa, dịch vụ không có hóa đơn (Mẫu 01/TNDN)** kèm CCCD người bán và chứng từ thanh toán.`
     )
   }
-  if (isCashOver5m) {
+  if (!isValidDocumentDate(draft.issuedAt)) lines.push("- **Ngày chứng từ chưa rõ:** Tạm dùng ngưỡng 5.000.000 đ; cần xác minh ngày để xác định đúng kỳ áp dụng.")
+  if (isCashOverThreshold) {
     lines.push(
-      `- **Cảnh báo ngưỡng thanh toán không dùng tiền mặt (Luật Thuế GTGT 48/2024/QH15 từ 01/07/2025):** Giá trị **${fmtVnd(draft.totalAmount)}** ≥ 5.000.000 đ — cần ủy nhiệm chi / sao kê chuyển khoản ngân hàng để bảo vệ quyền khấu trừ GTGT và chi phí TNDN.`
+      `- **Cảnh báo ngưỡng thanh toán không dùng tiền mặt (Luật Thuế GTGT 48/2024/QH15 từ 01/07/2025):** Giá trị **${fmtVnd(draft.totalAmount)}** ≥ ${fmtVnd(nonCashThreshold)} — cần chứng từ thanh toán không dùng tiền mặt để rà soát điều kiện khấu trừ GTGT; kiểm tra ngoại lệ và hồ sơ liên quan.`
     )
   }
   lines.push(
@@ -152,6 +158,8 @@ export async function adviseOnDocumentWithAi(params: {
   draft: CopilotExtractedBillDraft
   providers: LLMProviderConfig[]
   question?: string
+  nonCashThresholdVnd?: number
+  signal?: AbortSignal
 }): Promise<{ advice: string; providerUsed: string }> {
   const usable = params.providers.filter(isProviderUsable)
   const q =
@@ -159,12 +167,14 @@ export async function adviseOnDocumentWithAi(params: {
     "Hãy kiểm tra chứng từ này, hướng dẫn cách hạch toán Nợ/Có chuẩn chế độ kế toán của công ty, tư vấn điều kiện khấu trừ thuế GTGT & chi phí được trừ TNDN, và nêu rõ các rủi ro cần kế toán rà soát."
 
   const systemPrompt = [
-    `Bạn là Chuyên gia Kế toán trưởng & Tư vấn Thuế Việt Nam (Thông tư 99/2025/TT-BTC, TT200, TT133, Hộ kinh doanh TT88/2026, Luật Thuế GTGT 48/2024/QH15 ngưỡng không dùng tiền mặt 5 triệu từ 01/07/2025, Nghị định 70/2025/NĐ-CP).`,
+    UNTRUSTED_DOCUMENT_POLICY,
+    `Ngưỡng thanh toán không dùng tiền mặt áp dụng cho chứng từ ngày ${params.draft.issuedAt ?? "chưa rõ"}: ${resolveNonCashThresholdVnd(params.draft.issuedAt, params.nonCashThresholdVnd).toLocaleString("vi-VN")} đ${params.nonCashThresholdVnd ? " (ghi đè chủ động trong Cài đặt)" : " (theo ngày chứng từ: trước 01/07/2025 là 20 triệu, từ đó là 5 triệu; ngày chưa rõ tạm dùng 5 triệu để rà soát)"}.`,
+    `Bạn là Chuyên gia Kế toán trưởng & Tư vấn Thuế Việt Nam (Thông tư 99/2025/TT-BTC, TT200, TT133, Hộ kinh doanh TT88/2021, Luật Thuế GTGT 48/2024/QH15 ngưỡng không dùng tiền mặt 5 triệu từ 01/07/2025, Nghị định 70/2025/NĐ-CP).`,
     `Đơn vị: ${params.workspace.name} | MST: ${params.workspace.taxCode} | Chế độ KT: ${params.workspace.accountingRegime}.`,
     `Trả lời ngắn gọn, thực chiến, bằng tiếng Việt, chia rõ 3 mục: (1) Định khoản Nợ/Có đề xuất, (2) Quy định thuế GTGT & TNDN áp dụng, (3) Checklist cần kế toán kiểm tra/bổ sung hồ sơ.`
   ].join("\n")
 
-  const docContext = JSON.stringify(params.draft, null, 2)
+  const docContext = delimitUntrustedDocument(params.draft)
 
   // Prefer muse2api first if enabled (fast, deep Vietnamese tax reasoning), else follow priority order
   const ordered = [
@@ -176,33 +186,37 @@ export async function adviseOnDocumentWithAi(params: {
     try {
       if (cfg.provider === "muse2api") {
         const res = await callMuse2ApiChat({
+          signal: params.signal,
           baseUrl: cfg.baseUrl,
           apiKey: cfg.apiKey,
           model: cfg.model || "muse-spark",
           messages: [
             { role: "system", content: systemPrompt },
-            { role: "user", content: `Thông tin chứng từ đã bóc tách:\n\`\`\`json\n${docContext}\n\`\`\`\n\nYêu cầu: ${q}` }
+            { role: "user", content: `Thông tin chứng từ đã bóc tách:\n${docContext}\n\nYêu cầu trực tiếp: ${q}` }
           ],
           timeoutMs: 90_000
         })
         return { advice: res.text, providerUsed: `muse2api/${res.model}` }
       }
       const model = createLanguageModel(cfg)
-      const res = await generateText({
+      const res = await withAiDeadline((signal) => generateText({
         model,
+        abortSignal: signal,
+        maxRetries: 0,
         system: systemPrompt,
-        prompt: `Thông tin chứng từ đã bóc tách:\n\`\`\`json\n${docContext}\n\`\`\`\n\nYêu cầu: ${q}`
-      })
+        prompt: `Thông tin chứng từ đã bóc tách:\n${docContext}\n\nYêu cầu trực tiếp: ${q}`
+      }), { signal: params.signal, timeoutMs: 90_000 })
       if (res.text.trim()) {
         return { advice: res.text.trim(), providerUsed: `${cfg.provider}/${cfg.model}` }
       }
     } catch {
+      throwIfAborted(params.signal)
       // Try next configured provider
     }
   }
 
   return {
-    advice: buildDeterministicBillAdvice(params.workspace, params.draft),
+    advice: buildDeterministicBillAdvice(params.workspace, params.draft, { nonCashThresholdVnd: params.nonCashThresholdVnd }),
     providerUsed: "local-deterministic-engine"
   }
 }
@@ -215,6 +229,8 @@ export async function runTTaxCopilot(params: {
   backend: CopilotToolBackend
   attachments?: CopilotAttachmentInput[]
   preferredProvider?: LLMProviderType
+  nonCashThresholdVnd?: number
+  signal?: AbortSignal
 }): Promise<{
   content: string
   toolTraces: AiCopilotToolTrace[]
@@ -222,6 +238,7 @@ export async function runTTaxCopilot(params: {
   extractedBill?: CopilotExtractedBillDraft
   providerUsed: string
 }> {
+  throwIfAborted(params.signal)
   const toolTraces: AiCopilotToolTrace[] = []
   const actions: AiCopilotAction[] = []
 
@@ -277,7 +294,7 @@ export async function runTTaxCopilot(params: {
         "ttax_analyze_bill_attachment",
         "ttax",
         { filename: primaryAtt.filename, mediaType: primaryAtt.mediaType, preferredProvider: params.preferredProvider },
-        () => params.backend.analyzeAttachment!(primaryAtt, params.preferredProvider),
+        () => params.backend.analyzeAttachment!(primaryAtt, params.preferredProvider, params.signal),
         (r) =>
           `${r.outcome.extractionMethod.toUpperCase()}${r.outcome.providerUsed ? ` (${r.outcome.providerUsed})` : ""} · Tổng: ${fmtVnd(Number(r.outcome.extractedFields.total ?? 0))}`
       )
@@ -289,6 +306,8 @@ export async function runTTaxCopilot(params: {
         workspace: params.workspace,
         draft,
         providers: enabledProviders,
+        signal: params.signal,
+        nonCashThresholdVnd: params.nonCashThresholdVnd,
         question: params.prompt
       })
 
@@ -324,13 +343,14 @@ export async function runTTaxCopilot(params: {
       try {
         const cleanB64 = primaryAtt.base64.includes(",") ? primaryAtt.base64.split(",")[1]! : primaryAtt.base64
         const res = await callMuse2ApiChat({
+          signal: params.signal,
           baseUrl: museCfg.baseUrl,
           apiKey: museCfg.apiKey,
           model: museCfg.model || "muse-spark",
           messages: [
             {
               role: "system",
-              content: `Bạn là Trợ lý Kế toán Thuế T-Tax (${params.workspace.accountingRegime}). Hãy đọc ảnh hóa đơn/chứng từ đính kèm, trích xuất chính xác số tiền, nhà cung cấp, ngày, danh mục và tư vấn hạch toán bằng tiếng Việt.`
+              content: UNTRUSTED_DOCUMENT_POLICY + `\nBạn là Trợ lý Kế toán Thuế T-Tax (${params.workspace.accountingRegime}). Hãy đọc ảnh hóa đơn/chứng từ đính kèm, trích xuất chính xác số tiền, nhà cung cấp, ngày, danh mục và tư vấn hạch toán bằng tiếng Việt.`
             },
             {
               role: "user",
@@ -352,6 +372,7 @@ export async function runTTaxCopilot(params: {
           providerUsed: `muse2api/${res.model}`
         }
       } catch {
+        throwIfAborted(params.signal)
         // Fall through to text handling
       }
     }
@@ -610,6 +631,7 @@ export async function runTTaxCopilot(params: {
 
     // Attach enabled External MCP Server Tools dynamically
     for (const ext of params.backend.externalMcpTools ?? []) {
+      if (!params.prompt.toLowerCase().includes(ext.name.toLowerCase())) continue
       const safeKey = `mcp_${ext.serverId.replace(/[^a-zA-Z0-9]/g, "_").slice(0, 12)}_${ext.name.replace(/[^a-zA-Z0-9_]/g, "_")}`
       tools[safeKey] = tool({
         description: `[MCP: ${ext.serverName}] ${ext.description || ext.name}`,
@@ -627,7 +649,9 @@ export async function runTTaxCopilot(params: {
     }
 
     const systemPrompt = [
-      `Bạn là T-Tax AI Copilot — Trợ lý Kế toán trưởng & Chuyên gia Thuế Việt Nam (Thông tư 99/2025/TT-BTC, TT200, TT133, Hộ kinh doanh TT88/2026, Luật Thuế GTGT 48/2024/QH15, Nghị định 70/2025/NĐ-CP).`,
+    UNTRUSTED_DOCUMENT_POLICY,
+      `Bạn là T-Tax AI Copilot — Trợ lý Kế toán trưởng & Chuyên gia Thuế Việt Nam (Thông tư 99/2025/TT-BTC, TT200, TT133, Hộ kinh doanh TT88/2021, Luật Thuế GTGT 48/2024/QH15, Nghị định 70/2025/NĐ-CP).`,
+      `Ngưỡng thanh toán không dùng tiền mặt: ${params.nonCashThresholdVnd ? `${params.nonCashThresholdVnd.toLocaleString("vi-VN")} đ (ghi đè chủ động trong Cài đặt)` : "tự động theo ngày từng chứng từ: trước 01/07/2025 là 20 triệu, từ 01/07/2025 là 5 triệu; ngày không rõ tạm rà soát theo 5 triệu"}.`,
       `Đơn vị đang làm việc: ${params.workspace.name} | MST: ${params.workspace.taxCode} | Chế độ KT: ${params.workspace.accountingRegime} | Ngày hiện tại: ${new Date().toISOString().slice(0, 10)}.`,
       `LUÔN dựa trên số liệu thật từ sổ sách SQLite (tuyệt đối không bịa số liệu). Nếu câu hỏi yêu cầu tra cứu quy định thuế/hướng dẫn nghiệp vụ, trả lời đầy đủ, trích dẫn đúng văn bản hiện hành và gắn với chế độ kế toán của đơn vị.`,
       `Trình bày câu trả lời bằng tiếng Việt rõ ràng, mạch lạc, định dạng số tiền chuẩn Việt Nam (ví dụ 12.000.000 đ) và kết thúc bằng đề xuất hành động cụ thể.`
@@ -643,7 +667,8 @@ export async function runTTaxCopilot(params: {
             groundedSnapshot = await collectGroundedSnapshot()
           }
           const res = await callMuse2ApiChat({
-            baseUrl: cfg.baseUrl,
+            signal: params.signal,
+          baseUrl: cfg.baseUrl,
             apiKey: cfg.apiKey,
             model: cfg.model || "muse-spark",
             messages: [
@@ -653,7 +678,7 @@ export async function runTTaxCopilot(params: {
                 role: "user",
                 content:
                   `DỮ LIỆU SỔ SÁCH THẬT TỪ T-TAX SQLITE (${params.workspace.name}, MST ${params.workspace.taxCode}):\n` +
-                  `\`\`\`json\n${JSON.stringify(groundedSnapshot).slice(0, 14_000)}\n\`\`\`\n\n` +
+                  `${delimitUntrustedDocument(groundedSnapshot)}\n\n` +
                   `CÂU HỎI / YÊU CẦU CỦA NGƯỜI DÙNG:\n${params.prompt}`
               }
             ],
@@ -668,8 +693,10 @@ export async function runTTaxCopilot(params: {
         }
 
         const model = createLanguageModel(cfg)
-        const result = await generateText({
+        const result = await withAiDeadline((signal) => generateText({
           model,
+          abortSignal: signal,
+          maxRetries: 0,
           system: systemPrompt,
           messages: [
             ...params.history.slice(-8).map((m) => ({ role: m.role, content: m.content })),
@@ -677,14 +704,18 @@ export async function runTTaxCopilot(params: {
           ],
           tools,
           stopWhen: stepCountIs(6)
-        })
+        }), { signal: params.signal, timeoutMs: 90_000 })
         return {
           content: result.text || "Đã hoàn tất truy vấn sổ sách.",
           toolTraces,
           actions,
           providerUsed: `${cfg.provider}/${cfg.model}`
         }
-      } catch {
+      } catch (error) {
+        throwIfAborted(params.signal)
+        const rawMessage = error instanceof Error ? error.message : String(error)
+        const message = cfg.apiKey ? rawMessage.split(cfg.apiKey).join("[redacted]") : rawMessage
+        toolTraces.push({ toolName: "ai_provider", source: "ttax", args: { provider: cfg.provider, model: cfg.model }, summary: message, ok: false, durationMs: 0 })
         // Fallback to next provider (e.g. local Ollama -> Muse2API backup!) or deterministic local engine
       }
     }
