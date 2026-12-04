@@ -450,6 +450,19 @@ export function registerIpcHandlers(params: {
         await writeFile(saveRes.filePath, res.buffer)
         return { savedPath: saveRes.filePath }
       }
+      case "exportCashBankBookExcel": {
+        const res = await service.exportCashBankBookExcel(
+          args[0] as string,
+          args[1] as "cash_s07" | "bank_s08",
+          args[2] as never
+        )
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename))
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
       case "getTrialBalance":
         return service.getTrialBalance(args[0] as string, args[1] as never)
       case "listOpeningBalances":

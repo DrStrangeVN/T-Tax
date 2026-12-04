@@ -96,10 +96,11 @@ Phát hành theo giấy phép **MIT** ([LICENSE](LICENSE)). Xem [NOTICE](NOTICE)
 
 ## Nâng cấp 0.2.0
 
-- **Bộ Báo cáo Tài chính chuẩn VAS (`B02-DN`/`B02-DNN` & `B01-DN`/`B01a-DNN`):** Tự động lập Báo cáo Kết quả Kinh doanh và Bảng Cân đối Kế toán (TT 99/2025, TT 200, TT 133, HKD 2026) kèm biên lợi nhuận gộp/ròng, kiểm chứng cân đối `Tài sản = Nguồn vốn` và xuất Excel 3 sheet (`B02-DN` + `B01-DN` + `CĐTK`).
-- **Kết chuyển cuối kỳ TK 911 một chạm:** Tự động kết chuyển Doanh thu/Chi phí → `911` → `421` kèm tùy chọn trích thuế TNDN 20% (`821`/`3334`), chống kết chuyển trùng, kiểm soát khóa sổ và giữ nguyên số liệu B02-DN sau khi kết chuyển.
-- **Tờ khai Thuế GTGT Mẫu 01/GTGT & Xuất XML HTKK (`01_GTGT_*.xml`):** Tính trực tiếp chỉ tiêu `[21]`–`[43]` (hỗ trợ nhóm giảm thuế 8% và lưu chỉ tiêu `[22]` chuyển kỳ trước), xuất XML nạp thẳng vào HTKK và xuất Sổ Nhật ký chung `S03a-DN` Excel.
-- **MCP v2 (18 tools) + Hiệu năng & Thiết kế Option 01:** Bổ sung tool `ttax_get_financial_statements`, `ttax_get_vat_declaration_01`, tăng tốc `getTrialBalance` bằng SQL `GROUP BY` + composite indexes, loại bỏ truy vấn thừa trong Kế toán VAS và đồng bộ hệ màu Option 01 Cupertino Liquid Monolith (Emerald Studio Finance).
+- **Trọn bộ Báo cáo Tài chính chuẩn VAS (`B02-DN`, `B01-DN` & `B03-DN` phương pháp trực tiếp):** Tự động lập Báo cáo Kết quả Kinh doanh, Bảng Cân đối Kế toán và Báo cáo Lưu chuyển Tiền tệ trực tiếp (TT 99/2025, TT 200, TT 133, HKD 2026) kèm so sánh Kỳ này vs Kỳ trước (`% Biến động`), đối chiếu Tiền cuối kỳ B03-DN khớp tuyệt đối với B01-DN `[110]`, kiểm chứng cân đối `Tài sản = Nguồn vốn` và xuất Excel 4 sheet (`B02-DN` + `B01-DN` + `B03-DN` + `CĐTK`).
+- **Kết chuyển cuối kỳ TK 911 chuẩn xác (kể cả số dư đảo/âm):** Tách riêng bút toán trích thuế TNDN 20% (`Nợ 821 / Có 3334`, `postedBy: "cit_accrual"`) khỏi bút toán kết chuyển 911 để B02-DN `[51]`/`[60]` khớp tuyệt đối với B01-DN `3334`/`421` sau khi kết chuyển; xử lý cả số dư đảo/điều chỉnh âm trên toàn bộ TK đầu 5–8 về `0` sạch sẽ, chống kết chuyển trùng và kiểm soát khóa sổ.
+- **Tờ khai Thuế GTGT Mẫu 01/GTGT & Xuất XML HTKK 5.x (`01_GTGT_*.xml`):** Tính trực tiếp chỉ tiêu `[21]`–`[43]`, bổ sung `<kyKKhaiTuNgay>`/`<kyKKhaiDenNgay>` (`DD/MM/YYYY`), tùy chọn loại thuế GTGT đầu vào tiền mặt vượt ngưỡng khỏi `[25]`, hỗ trợ điều chỉnh `[37]`/`[38]`, tách rõ phụ lục chi tiết giảm thuế 8% (thuế giảm 2%), xuất XML nạp thẳng HTKK 5.x.
+- **Sổ sách Kế toán & Radar Pháp lý Top 1:** Bổ sung **Lịch Hạn nộp Thuế Việt Nam** (01/GTGT tháng/quý, tạm nộp TNDN quý, quyết toán năm 31/03) & **Sức khỏe Sổ sách** trên Dashboard; xuất nhanh **Sổ Nhật ký chung (`S03a-DN`)**, **Sổ Quỹ Tiền mặt (`S07-DN`)** và **Sổ Tiền gửi Ngân hàng (`S08-DN`)** chuẩn Excel với đầy đủ Desktop IPC & Web HTTP parity.
+- **MCP v2 (18 tools) + Hiệu năng & Thiết kế Option 01:** Nâng cấp tool `ttax_get_financial_statements` (gồm B03-DN & so sánh kỳ) và `ttax_get_vat_declaration_01` (`[25]`/`[37]`/`[38]`), tăng tốc `getTrialBalance` bằng SQL `GROUP BY` + composite indexes và đồng bộ hệ màu Option 01 Cupertino Liquid Monolith (Emerald Studio Finance).
 
 ## Nâng cấp 0.1.1
 

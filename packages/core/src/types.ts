@@ -559,6 +559,8 @@ export interface FinancialStatementsReport {
   regime: AccountingRegime
   dateFrom?: string
   dateTo?: string
+  compareDateFrom?: string
+  compareDateTo?: string
   generatedAt: string
   incomeStatement: {
     formCode: string
@@ -587,6 +589,29 @@ export interface FinancialStatementsReport {
     balanced: boolean
     diffVnd: number
   }
+  cashFlowStatement: {
+    formCode: string
+    title: string
+    method: "direct"
+    rows: FinancialStatementRow[]
+    operatingCashVnd: number
+    investingCashVnd: number
+    financingCashVnd: number
+    netCashChangeVnd: number
+    openingCashVnd: number
+    closingCashVnd: number
+    balanceSheetCashVnd: number
+    reconciled: boolean
+  }
+}
+
+export interface VatSales8AppendixItem {
+  issuedAt: string
+  invoiceNumber: string
+  merchant: string
+  preTaxVnd: number
+  vat8Vnd: number
+  vatSaved2Vnd: number
 }
 
 export interface VatDeclaration01Report {
@@ -596,12 +621,16 @@ export interface VatDeclaration01Report {
   taxPeriodType: "monthly" | "quarterly"
   year: number
   periodNumber: number
+  periodFromDmy: string
+  periodToDmy: string
   priorCarryForwardVnd: number // [22]
   ct21NoActivity: boolean
   ct22PriorDeductibleVnd: number
   ct23InputPreTaxVnd: number
   ct24InputVatVnd: number
   ct25DeductibleInputVatVnd: number
+  autoExcludeNonCashFromCt25: boolean
+  nonDeductibleInputVatVnd: number
   ct26SalesExemptVnd: number // KCT
   ct27SalesTaxableTotalVnd: number
   ct28SalesVatTotalVnd: number
@@ -614,15 +643,23 @@ export interface VatDeclaration01Report {
   ct34TotalSalesPreTaxVnd: number
   ct35TotalSalesVatVnd: number
   ct36PeriodNetVatVnd: number
+  ct37AdjustDecreaseVnd: number // [37] Điều chỉnh giảm GTGT còn được khấu trừ các kỳ trước
+  ct38AdjustIncreaseVnd: number // [38] Điều chỉnh tăng GTGT còn được khấu trừ các kỳ trước
   ct40aPayableVnd: number
   ct40PayableVnd: number
   ct41RemainingDeductibleVnd: number
   ct43NextPeriodCarryForwardVnd: number
+  sales10OnlyPreTaxVnd: number
+  sales10OnlyVatVnd: number
   sales8ReducedPreTaxVnd: number
   sales8ReducedVatVnd: number
+  sales8ReducedInvoiceCount: number
+  sales8VatSavedVnd: number
+  sales8AppendixItems: VatSales8AppendixItem[]
   inputInvoiceCount: number
   outputInvoiceCount: number
   nonCashWarningVnd: number
+  nonCashWarningCount: number
   byRate: Array<{ vatRate: string; inputPreTax: number; inputVat: number; outputPreTax: number; outputVat: number }>
 }
 
@@ -630,10 +667,25 @@ export interface PeriodClosingResult {
   posted: boolean
   voucherNo?: string
   entryId?: string
+  citVoucherNo?: string
+  citEntryId?: string
   revenueClosedVnd: number
   expenseClosedVnd: number
   citAccruedVnd: number
   netProfitVnd: number
   lineCount: number
   message?: string
+}
+
+export interface VietnamTaxDeadlineItem {
+  id: string
+  title: string
+  formCode: string
+  periodLabel: string
+  dueDateIso: string
+  dueDateVi: string
+  daysLeft: number
+  status: "overdue" | "urgent" | "upcoming" | "ok"
+  targetTab: "vat" | "statements" | "hkd"
+  note: string
 }

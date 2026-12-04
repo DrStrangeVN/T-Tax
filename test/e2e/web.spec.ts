@@ -55,23 +55,35 @@ test("Web: protected API, token session, exports, responsive accounting pages an
     const result = await page.evaluate(async (wsId) => {
       const response = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "ledger", workspaceId: wsId, accountCode: "1111" }) })
       const bctcRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "financial_statements", workspaceId: wsId }) })
-      const xmlRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "vat01_xml", workspaceId: wsId }) })
+      const s07Res = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "cash_s07", workspaceId: wsId }) })
+      const s08Res = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "bank_s08", workspaceId: wsId }) })
+      const xmlRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "vat01_xml", workspaceId: wsId, ct37AdjustDecreaseVnd: 100000 }) })
       const xmlText = await xmlRes.text()
       return {
         status: response.status,
         size: (await response.arrayBuffer()).byteLength,
         bctcStatus: bctcRes.status,
         bctcSize: (await bctcRes.arrayBuffer()).byteLength,
+        s07Status: s07Res.status,
+        s07Size: (await s07Res.arrayBuffer()).byteLength,
+        s08Status: s08Res.status,
+        s08Size: (await s08Res.arrayBuffer()).byteLength,
         xmlStatus: xmlRes.status,
-        xmlHasHeader: xmlText.includes("<HSoThueDTu")
+        xmlHasHeader: xmlText.includes("<HSoThueDTu"),
+        xmlHasBounds: xmlText.includes("<kyKKhaiTuNgay>") && xmlText.includes("<kyKKhaiDenNgay>") && xmlText.includes("<ct37>100000</ct37>")
       }
     }, ws)
     expect(result.status).toBe(200)
     expect(result.size).toBeGreaterThan(1000)
     expect(result.bctcStatus).toBe(200)
     expect(result.bctcSize).toBeGreaterThan(1000)
+    expect(result.s07Status).toBe(200)
+    expect(result.s07Size).toBeGreaterThan(1000)
+    expect(result.s08Status).toBe(200)
+    expect(result.s08Size).toBeGreaterThan(1000)
     expect(result.xmlStatus).toBe(200)
     expect(result.xmlHasHeader).toBe(true)
+    expect(result.xmlHasBounds).toBe(true)
     await page.locator('[data-nav="converter"]').click()
     await page.locator("summary").filter({ hasText: "PDF / Ảnh" }).click()
     const input = page.getByLabel("Chọn tài liệu trích xuất")

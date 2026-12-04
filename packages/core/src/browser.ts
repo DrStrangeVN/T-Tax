@@ -9,3 +9,4 @@ export type { GdtCaptchaChallenge, GdtInvoiceSummary } from "./gdt-portal/client
 export type { OutgoingInvoiceTemplateData } from "./export/vn-exporters.js"
 
 export * from "./accounting/non-cash-threshold.js"
+export * from "./accounting/tax-calendar.js"

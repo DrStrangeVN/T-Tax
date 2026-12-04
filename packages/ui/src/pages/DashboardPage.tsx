@@ -10,9 +10,11 @@ import {
   Clock,
   CalendarClock,
   Inbox,
-  ChevronRight
+  ChevronRight,
+  CheckCircle2
 } from "lucide-react"
 import type { FinancialStatementsReport, WorkspaceDTO } from "@t-tax/core"
+import { computeVietnamTaxDeadlines } from "@t-tax/core/browser"
 import { useTransport, smartIngestFileList } from "../transport/client.js"
 import { formatMoney, formatShortVnd } from "../utils/format.js"
 import type { NavPage } from "../components/LiquidShell.js"
@@ -202,7 +204,79 @@ export function DashboardPage({
     return m
   }, [s.monthlySeries])
   const hoveredPoint = s.monthlySeries.find((p) => p.period === hoveredPeriod) ?? null
-  const deadline = useMemo(() => getNextVatDeadline(taxPeriod), [taxPeriod])
+  const taxDeadlines = useMemo(
+    () =>
+      computeVietnamTaxDeadlines(
+        new Date(),
+        taxPeriod === "monthly" ? "monthly" : "quarterly",
+        workspace.accountingRegime
+      ),
+    [taxPeriod, workspace.accountingRegime]
+  )
+  const primaryDeadline = taxDeadlines[0]
+  const deadline = primaryDeadline
+    ? {
+        label: primaryDeadline.title,
+        dueText: primaryDeadline.dueDateVi,
+        daysLeft: primaryDeadline.daysLeft,
+        urgent: primaryDeadline.status === "urgent" || primaryDeadline.status === "overdue"
+      }
+    : getNextVatDeadline(taxPeriod)
+
+  const bookHealthChecks = useMemo(() => {
+    const isHkd = workspace.accountingRegime === "HKD_2026"
+    const inboxClean = s.unreviewedCount === 0
+    const complianceClean = s.complianceWarnings === 0
+    const bctcBalanced =
+      fsSnapshot !== null
+        ? fsSnapshot.balanceSheet.balanced && fsSnapshot.cashFlowStatement.reconciled
+        : true
+    const closedAndLocked = isHkd
+      ? Boolean(workspace.lockDate)
+      : Boolean(workspace.lockDate) && (fsSnapshot?.balanceSheet.unclosedPeriodProfitVnd ?? 0) === 0
+    return [
+      {
+        id: "inbox",
+        label: "Hộp thư AI đã duyệt sạch",
+        detail: inboxClean ? "0 chứng từ tồn đọng" : `${s.unreviewedCount} chứng từ chờ bóc tách / ghi sổ`,
+        ok: inboxClean,
+        onClick: () => onNavigate("unsorted")
+      },
+      {
+        id: "compliance",
+        label: "Không còn cảnh báo tuân thủ thuế",
+        detail: complianceClean ? "100% hóa đơn hợp lệ" : `${s.complianceWarnings} giao dịch có cảnh báo cần rà soát`,
+        ok: complianceClean,
+        onClick: () => onNavigate("transactions")
+      },
+      {
+        id: "balanced",
+        label: "Cân đối B01-DN & Khớp tiền B03-DN",
+        detail: bctcBalanced ? "Tài sản = Nguồn vốn · LCTT khớp TK 111/112" : "Phát hiện chênh lệch cần kiểm tra sổ cái",
+        ok: bctcBalanced,
+        onClick: () => (onOpenAccountingTab ? onOpenAccountingTab("statements") : onNavigate("accounting"))
+      },
+      {
+        id: "closing",
+        label: isHkd ? "Khóa sổ kỳ kế toán" : "Kết chuyển 911 & Khóa sổ kỳ",
+        detail: closedAndLocked
+          ? `Đã khóa sổ đến ${workspace.lockDate}`
+          : workspace.lockDate
+            ? `Khóa đến ${workspace.lockDate} · Còn KQKD chưa KC 911`
+            : "Chưa khóa sổ kỳ kế toán hiện tại",
+        ok: closedAndLocked,
+        onClick: () =>
+          isHkd
+            ? onNavigate("settings")
+            : onOpenAccountingTab
+              ? onOpenAccountingTab("statements")
+              : onNavigate("accounting")
+      }
+    ]
+  }, [s.unreviewedCount, s.complianceWarnings, fsSnapshot, workspace.lockDate, workspace.accountingRegime, onNavigate, onOpenAccountingTab])
+
+  const bookHealthPassed = bookHealthChecks.filter((c) => c.ok).length
+  const bookHealthPct = Math.round((bookHealthPassed / bookHealthChecks.length) * 100)
   const actionItems = s.actionItems ?? []
   const maxCat = s.categoryBreakdown[0]?.total || 1
 
@@ -306,7 +380,7 @@ export function DashboardPage({
               className="gb hl"
             >
               <Scale size={13.5} strokeWidth={1.8} />
-              <span>BCTC B01/B02-DN</span>
+              <span>BCTC B01/B02/B03-DN</span>
             </button>
             <button type="button" onClick={() => onNavigate("converter")} className="gb">
               <Sparkles size={13.5} strokeWidth={1.8} />
@@ -594,6 +668,104 @@ export function DashboardPage({
                 }}
               />
             </label>
+          </div>
+        </div>
+
+        {/* Vietnam Tax Deadlines Calendar + Book Closing Health */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-[13.5px] font-semibold text-[var(--text)] flex items-center gap-2">
+                <CalendarClock size={15} strokeWidth={1.8} className="text-[var(--cyan)]" />
+                <span>Lịch Hạn nộp Thuế Việt Nam</span>
+              </h2>
+              <span className="tag tnum">
+                {workspace.accountingRegime === "HKD_2026"
+                  ? "HKD Quý"
+                  : taxPeriod === "monthly"
+                    ? "Kê khai Tháng"
+                    : "Kê khai Quý"}
+              </span>
+            </div>
+            <div className="space-y-2">
+              {taxDeadlines.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={item.note}
+                  onClick={() =>
+                    onOpenAccountingTab ? onOpenAccountingTab(item.targetTab) : onNavigate("accounting")
+                  }
+                  className="w-full p-2.5 rounded-[10px] border border-[var(--line)] bg-[var(--raised)] hover:border-[var(--cyan)] flex items-center justify-between gap-2 text-left transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="tag font-mono text-[10px] shrink-0">{item.formCode}</span>
+                      <span className="text-[12px] font-medium text-[var(--text)] truncate">{item.title}</span>
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)] tnum mt-0.5 truncate">
+                      Hạn chót {item.dueDateVi} · {item.note}
+                    </div>
+                  </div>
+                  <span
+                    className={`tag tnum shrink-0 ${
+                      item.status === "overdue"
+                        ? "tag-err"
+                        : item.status === "urgent"
+                          ? "tag-warn"
+                          : item.status === "upcoming"
+                            ? "tag-info"
+                            : "tag-ok"
+                    }`}
+                  >
+                    {item.daysLeft >= 0 ? `Còn ${item.daysLeft} ngày` : `Quá hạn ${Math.abs(item.daysLeft)}n`}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4">
+            <div className="flex items-center justify-between mb-2.5">
+              <h2 className="text-[13.5px] font-semibold text-[var(--text)] flex items-center gap-2">
+                <CheckCircle2
+                  size={15}
+                  strokeWidth={1.8}
+                  className={bookHealthPct === 100 ? "text-[var(--green)]" : "text-[var(--amber)]"}
+                />
+                <span>Sức khỏe Sổ sách & Tiến độ Đóng sổ</span>
+              </h2>
+              <span className={`tag tnum ${bookHealthPct === 100 ? "tag-ok" : "tag-warn"}`}>
+                {bookHealthPassed}/{bookHealthChecks.length} ({bookHealthPct}%)
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-[var(--track)] overflow-hidden mb-3">
+              <div
+                className="h-full rounded-full transition-all"
+                style={{
+                  width: `${bookHealthPct}%`,
+                  backgroundColor: bookHealthPct === 100 ? "var(--green)" : "var(--amber)"
+                }}
+              />
+            </div>
+            <div className="space-y-1.5">
+              {bookHealthChecks.map((chk) => (
+                <button
+                  key={chk.id}
+                  type="button"
+                  onClick={chk.onClick}
+                  className="w-full px-2.5 py-2 rounded-[9px] border border-[var(--line)] bg-[var(--raised)] hover:bg-[var(--row-h)] flex items-center justify-between gap-2 text-left transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-[var(--text)] truncate">{chk.label}</div>
+                    <div className="text-[10.5px] text-[var(--muted)] truncate">{chk.detail}</div>
+                  </div>
+                  <span className={`tag shrink-0 ${chk.ok ? "tag-ok" : "tag-warn"}`}>
+                    {chk.ok ? "Đạt" : "Cần xử lý"}
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 

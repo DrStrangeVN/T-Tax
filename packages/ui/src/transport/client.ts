@@ -204,18 +204,37 @@ export interface TTaxTransport {
   ) => Promise<PeriodClosingResult>
   getVatDeclaration01?: (
     workspaceId: string,
-    opts?: { dateFrom?: string; dateTo?: string; priorCarryForwardVnd?: number }
+    opts?: {
+      dateFrom?: string
+      dateTo?: string
+      priorCarryForwardVnd?: number
+      autoExcludeNonCashFromCt25?: boolean
+      ct37AdjustDecreaseVnd?: number
+      ct38AdjustIncreaseVnd?: number
+    }
   ) => Promise<VatDeclaration01Report>
   exportHtkk01GtgtXml?: (
     workspaceId: string,
-    opts?: { dateFrom?: string; dateTo?: string; priorCarryForwardVnd?: number }
+    opts?: {
+      dateFrom?: string
+      dateTo?: string
+      priorCarryForwardVnd?: number
+      autoExcludeNonCashFromCt25?: boolean
+      ct37AdjustDecreaseVnd?: number
+      ct38AdjustIncreaseVnd?: number
+    }
   ) => Promise<{ savedPath?: string; canceled?: boolean }>
   exportFinancialStatementsExcel?: (
     workspaceId: string,
-    opts?: { dateFrom?: string; dateTo?: string }
+    opts?: { dateFrom?: string; dateTo?: string; compareDateFrom?: string; compareDateTo?: string }
   ) => Promise<{ savedPath?: string; canceled?: boolean }>
   exportGeneralJournalExcel?: (
     workspaceId: string,
+    opts?: { dateFrom?: string; dateTo?: string }
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
+  exportCashBankBookExcel?: (
+    workspaceId: string,
+    kind: "cash_s07" | "bank_s08",
     opts?: { dateFrom?: string; dateTo?: string }
   ) => Promise<{ savedPath?: string; canceled?: boolean }>
   getTrialBalance: (workspaceId: string, opts?: { dateFrom?: string; dateTo?: string }) => Promise<TrialBalanceRow[]>
@@ -544,14 +563,23 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
           type: "vat01_xml",
           workspaceId: wsId,
           filters: { dateFrom: opts?.dateFrom, dateTo: opts?.dateTo },
-          priorCarryForwardVnd: opts?.priorCarryForwardVnd
+          priorCarryForwardVnd: opts?.priorCarryForwardVnd,
+          autoExcludeNonCashFromCt25: opts?.autoExcludeNonCashFromCt25,
+          ct37AdjustDecreaseVnd: opts?.ct37AdjustDecreaseVnd,
+          ct38AdjustIncreaseVnd: opts?.ct38AdjustIncreaseVnd
         },
         "01_GTGT_HTKK.xml"
       ),
     exportFinancialStatementsExcel: (wsId, opts) =>
-      downloadFile("/export-custom", { type: "financial_statements", workspaceId: wsId, filters: opts }, "bctc_b01_b02.xlsx"),
+      downloadFile("/export-custom", { type: "financial_statements", workspaceId: wsId, filters: opts }, "bctc_b01_b02_b03.xlsx"),
     exportGeneralJournalExcel: (wsId, opts) =>
       downloadFile("/export-custom", { type: "general_journal", workspaceId: wsId, filters: opts }, "so_nhat_ky_chung_S03a.xlsx"),
+    exportCashBankBookExcel: (wsId, kind, opts) =>
+      downloadFile(
+        "/export-custom",
+        { type: kind, workspaceId: wsId, filters: opts },
+        kind === "cash_s07" ? "so_quy_tien_mat_S07.xlsx" : "so_tien_gui_nh_S08.xlsx"
+      ),
     getTrialBalance: (wsId, opts) => post("/rpc", { method: "getTrialBalance", args: [wsId, opts] }),
     listOpeningBalances: (wsId) => post("/rpc", { method: "listOpeningBalances", args: [wsId] }),
     saveOpeningBalances: (wsId, rows) => post("/rpc", { method: "saveOpeningBalances", args: [wsId, rows] }),

@@ -93,6 +93,7 @@ export function buildDesktopTransport(platform: "macos" | "windows" | "linux"): 
     exportHtkk01GtgtXml: (id, opts) => b.rpc("exportHtkk01GtgtXml", id, opts),
     exportFinancialStatementsExcel: (id, opts) => b.rpc("exportFinancialStatementsExcel", id, opts),
     exportGeneralJournalExcel: (id, opts) => b.rpc("exportGeneralJournalExcel", id, opts),
+    exportCashBankBookExcel: (id, kind, opts) => b.rpc("exportCashBankBookExcel", id, kind, opts),
     getTrialBalance: (id, opts) => b.rpc("getTrialBalance", id, opts),
     listOpeningBalances: (id) => b.rpc("listOpeningBalances", id),
     saveOpeningBalances: (id, rows) => b.rpc("saveOpeningBalances", id, rows),

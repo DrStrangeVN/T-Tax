@@ -273,6 +273,9 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
   const [trialRows, setTrialRows] = useState<TrialBalanceRow[]>([])
   const [vatReport, setVatReport] = useState<VatDeclaration01Report | null>(null)
   const [priorVatCarryInput, setPriorVatCarryInput] = useState<number>(0)
+  const [vatAdjust37Input, setVatAdjust37Input] = useState<number>(0)
+  const [vatAdjust38Input, setVatAdjust38Input] = useState<number>(0)
+  const [vatExcludeNonCash, setVatExcludeNonCash] = useState<boolean>(false)
   const [accounts, setAccounts] = useState<AccountOption[]>([])
   const [txRows, setTxRows] = useState<Array<Record<string, unknown>>>([])
   const [bankRows, setBankRows] = useState<BankStmtRow[]>([])
@@ -361,6 +364,9 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
       if (vat01) {
         setVatReport(vat01)
         setPriorVatCarryInput(vat01.ct22PriorDeductibleVnd)
+        setVatAdjust37Input(vat01.ct37AdjustDecreaseVnd ?? 0)
+        setVatAdjust38Input(vat01.ct38AdjustIncreaseVnd ?? 0)
+        setVatExcludeNonCash(Boolean(vat01.autoExcludeNonCashFromCt25))
       }
       if (accs) setAccounts(accs.map((a) => ({ code: String(a.code ?? ""), name: String(a.name ?? "") })))
       if (bk) {
@@ -381,17 +387,22 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
     loadAll().catch(() => {})
   }, [loadAll])
 
-  const handleSavePriorVatCarry = async () => {
+  const handleSaveVatOptions = async (overrideExcludeNonCash?: boolean) => {
     if (!transport.getVatDeclaration01) return
+    const nextExclude = overrideExcludeNonCash !== undefined ? overrideExcludeNonCash : vatExcludeNonCash
     try {
       const updated = await transport.getVatDeclaration01(workspace.id, {
         ...range,
-        priorCarryForwardVnd: Math.max(0, Math.round(priorVatCarryInput || 0))
+        priorCarryForwardVnd: Math.max(0, Math.round(priorVatCarryInput || 0)),
+        ct37AdjustDecreaseVnd: Math.max(0, Math.round(vatAdjust37Input || 0)),
+        ct38AdjustIncreaseVnd: Math.max(0, Math.round(vatAdjust38Input || 0)),
+        autoExcludeNonCashFromCt25: nextExclude
       })
       setVatReport(updated)
-      onToast("Đã cập nhật chỉ tiêu [22] Thuế GTGT khấu trừ kỳ trước.", "ok")
+      setVatExcludeNonCash(updated.autoExcludeNonCashFromCt25)
+      onToast("Đã cập nhật tham số Tờ khai 01/GTGT ([22], [25], [37], [38]).", "ok")
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Không thể cập nhật chỉ tiêu [22]", "err")
+      onToast(err instanceof Error ? err.message : "Không thể cập nhật tham số 01/GTGT", "err")
     }
   }
 
@@ -400,10 +411,13 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
     try {
       const res = await transport.exportHtkk01GtgtXml(workspace.id, {
         ...range,
-        priorCarryForwardVnd: Math.max(0, Math.round(priorVatCarryInput || 0))
+        priorCarryForwardVnd: Math.max(0, Math.round(priorVatCarryInput || 0)),
+        ct37AdjustDecreaseVnd: Math.max(0, Math.round(vatAdjust37Input || 0)),
+        ct38AdjustIncreaseVnd: Math.max(0, Math.round(vatAdjust38Input || 0)),
+        autoExcludeNonCashFromCt25: vatExcludeNonCash
       })
       if (!res.canceled && res.savedPath) {
-        onToast(`Đã xuất Tờ khai 01/GTGT XML (HTKK): ${res.savedPath}`, "ok")
+        onToast(`Đã xuất Tờ khai 01/GTGT XML (HTKK 5.x): ${res.savedPath}`, "ok")
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Lỗi xuất XML 01/GTGT", "err")
@@ -419,6 +433,21 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Lỗi xuất Sổ Nhật ký chung", "err")
+    }
+  }
+
+  const handleExportCashBankBook = async (kind: "cash_s07" | "bank_s08") => {
+    if (!transport.exportCashBankBookExcel) return
+    try {
+      const res = await transport.exportCashBankBookExcel(workspace.id, kind, range)
+      if (!res.canceled && res.savedPath) {
+        onToast(
+          `Đã xuất ${kind === "cash_s07" ? "Sổ Quỹ Tiền mặt (S07-DN)" : "Sổ Tiền gửi Ngân hàng (S08-DN)"}: ${res.savedPath}`,
+          "ok"
+        )
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi xuất Sổ Quỹ / Sổ Ngân hàng", "err")
     }
   }
 
@@ -762,6 +791,14 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
                   <Download size={13} />
                   <span>Sổ NKC</span>
                 </button>
+                <button type="button" onClick={() => void handleExportCashBankBook("cash_s07")} className="gb" title="Xuất Sổ Quỹ Tiền mặt Mẫu S07-DN (TK 111)">
+                  <Download size={13} />
+                  <span>Sổ Quỹ S07</span>
+                </button>
+                <button type="button" onClick={() => void handleExportCashBankBook("bank_s08")} className="gb" title="Xuất Sổ Tiền gửi Ngân hàng Mẫu S08-DN (TK 112)">
+                  <Download size={13} />
+                  <span>Sổ NH S08</span>
+                </button>
                 <button type="button" onClick={() => setShowManualJeModal(true)} className="pb">
                   <Plus size={13} />
                   <span>Phiếu kế toán</span>
@@ -769,9 +806,25 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
               </>
             )}
             {tab === "trial_balance" && (
-              <button type="button" onClick={openOpeningModal} className="gb hl">
-                <Plus size={13} />
-                <span>Số dư đầu kỳ</span>
+              <>
+                <button type="button" onClick={() => void handleExportCashBankBook("cash_s07")} className="gb" title="Xuất Sổ Quỹ Tiền mặt Mẫu S07-DN (TK 111)">
+                  <Download size={13} />
+                  <span>Sổ Quỹ S07</span>
+                </button>
+                <button type="button" onClick={() => void handleExportCashBankBook("bank_s08")} className="gb" title="Xuất Sổ Tiền gửi Ngân hàng Mẫu S08-DN (TK 112)">
+                  <Download size={13} />
+                  <span>Sổ NH S08</span>
+                </button>
+                <button type="button" onClick={openOpeningModal} className="gb hl">
+                  <Plus size={13} />
+                  <span>Số dư đầu kỳ</span>
+                </button>
+              </>
+            )}
+            {tab === "bank" && (
+              <button type="button" onClick={() => void handleExportCashBankBook("bank_s08")} className="gb" title="Xuất Sổ Tiền gửi Ngân hàng Mẫu S08-DN (TK 112)">
+                <Download size={13} />
+                <span>Sổ NH S08</span>
               </button>
             )}
             {tab === "vat" && (
@@ -968,6 +1021,7 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
         {tab === "statements" && (
           <FinancialStatementsTab
             workspace={workspace}
+            period={period}
             range={range}
             onChanged={() => {
               onRefreshCounts?.()
@@ -982,46 +1036,102 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
             {/* Official Vietnam VAT Return Form 01/GTGT Live Summary */}
             {vatReport && (
               <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="text-[13px] font-semibold text-[var(--text)]">
-                      Tờ khai Thuế GTGT Mẫu 01/GTGT (TT 80/2021) — Kỳ {vatReport.periodLabel}
+                      Tờ khai Thuế GTGT Mẫu 01/GTGT (TT 80/2021 · HTKK 5.x) — Kỳ {vatReport.periodLabel}
                     </div>
-                    <div className="text-[11px] text-[var(--muted)] tnum">
-                      {vatReport.inputInvoiceCount} HĐ mua vào · {vatReport.outputInvoiceCount} HĐ bán ra
-                      {vatReport.sales8ReducedPreTaxVnd > 0
-                        ? ` · Gồm nhóm giảm thuế 8%: ${formatMoney(vatReport.sales8ReducedPreTaxVnd)} (VAT ${formatMoney(vatReport.sales8ReducedVatVnd)})`
-                        : ""}
+                    <div className="text-[11px] text-[var(--muted)] tnum mt-0.5">
+                      Kỳ khai: {vatReport.periodFromDmy} – {vatReport.periodToDmy} · {vatReport.inputInvoiceCount} HĐ mua vào ·{" "}
+                      {vatReport.outputInvoiceCount} HĐ bán ra
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <label className="text-[11px] text-[var(--muted)] whitespace-nowrap">[22] Khấu trừ kỳ trước:</label>
-                    <MoneyInput
-                      value={priorVatCarryInput}
-                      onChange={setPriorVatCarryInput}
-                      className="h-8 w-[140px] px-2.5 rounded-[8px] bg-[var(--raised)] border border-[var(--line)] text-[12px] tnum"
-                    />
-                    <button type="button" onClick={() => void handleSavePriorVatCarry()} className="gb h-8">
-                      Lưu [22]
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <label className="text-[11px] text-[var(--muted)] whitespace-nowrap">[22] Kỳ trước:</label>
+                      <MoneyInput
+                        value={priorVatCarryInput}
+                        onChange={setPriorVatCarryInput}
+                        className="h-8 w-[120px] px-2 rounded-[8px] bg-[var(--raised)] border border-[var(--line)] text-[12px] tnum"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <label className="text-[11px] text-[var(--muted)] whitespace-nowrap" title="Điều chỉnh giảm GTGT còn được khấu trừ các kỳ trước">
+                        [37] ĐC giảm:
+                      </label>
+                      <MoneyInput
+                        value={vatAdjust37Input}
+                        onChange={setVatAdjust37Input}
+                        className="h-8 w-[112px] px-2 rounded-[8px] bg-[var(--raised)] border border-[var(--line)] text-[12px] tnum"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <label className="text-[11px] text-[var(--muted)] whitespace-nowrap" title="Điều chỉnh tăng GTGT còn được khấu trừ các kỳ trước">
+                        [38] ĐC tăng:
+                      </label>
+                      <MoneyInput
+                        value={vatAdjust38Input}
+                        onChange={setVatAdjust38Input}
+                        className="h-8 w-[112px] px-2 rounded-[8px] bg-[var(--raised)] border border-[var(--line)] text-[12px] tnum"
+                      />
+                    </div>
+                    <button type="button" onClick={() => void handleSaveVatOptions()} className="gb h-8">
+                      Lưu chỉ tiêu
                     </button>
                   </div>
                 </div>
 
+                {/* Transparent [25] Non-Cash Over-Threshold Handling Bar */}
+                {vatReport.nonCashWarningVnd > 0 && (
+                  <div className="rounded-[10px] border border-[var(--line2)] bg-[var(--raised)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                    <div className="text-[var(--amber)] font-medium">
+                      Phát hiện {vatReport.nonCashWarningCount} HĐ mua vào tiền mặt vượt ngưỡng (tổng VAT{" "}
+                      <span className="tnum font-bold">{formatMoney(vatReport.nonCashWarningVnd)}</span>) không đủ điều kiện khấu trừ theo Luật GTGT 48/2024.
+                    </div>
+                    <label className="inline-flex items-center gap-2 text-[var(--text)] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={vatExcludeNonCash}
+                        onChange={(e) => {
+                          const next = e.target.checked
+                          setVatExcludeNonCash(next)
+                          void handleSaveVatOptions(next)
+                        }}
+                        className="accent-[var(--accent)]"
+                      />
+                      <span>Tự động trừ khỏi [25] được khấu trừ</span>
+                    </label>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
                   <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
-                    <div className="text-[10.5px] text-[var(--muted)]">[23]/[24] Mua vào & VAT vào</div>
-                    <div className="text-[14px] font-bold tnum text-[var(--cyan)] mt-0.5">{formatMoney(vatReport.ct24InputVatVnd)}</div>
-                    <div className="text-[10.5px] text-[var(--dim)] tnum">DS: {formatMoney(vatReport.ct23InputPreTaxVnd)}</div>
+                    <div className="text-[10.5px] text-[var(--muted)]">[24] VAT vào / [25] Được khấu trừ</div>
+                    <div className="text-[14px] font-bold tnum text-[var(--cyan)] mt-0.5">
+                      {formatMoney(vatReport.ct25DeductibleInputVatVnd)}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--dim)] tnum">
+                      [23] DS: {formatMoney(vatReport.ct23InputPreTaxVnd)}
+                      {vatReport.nonDeductibleInputVatVnd > 0
+                        ? ` · Loại TM: -${formatMoney(vatReport.nonDeductibleInputVatVnd)}`
+                        : ` · [24]: ${formatMoney(vatReport.ct24InputVatVnd)}`}
+                    </div>
                   </div>
                   <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
                     <div className="text-[10.5px] text-[var(--muted)]">[34]/[35] Bán ra & VAT ra</div>
                     <div className="text-[14px] font-bold tnum text-[var(--amber)] mt-0.5">{formatMoney(vatReport.ct35TotalSalesVatVnd)}</div>
-                    <div className="text-[10.5px] text-[var(--dim)] tnum">DS: {formatMoney(vatReport.ct34TotalSalesPreTaxVnd)}</div>
+                    <div className="text-[10.5px] text-[var(--dim)] tnum">
+                      DS: {formatMoney(vatReport.ct34TotalSalesPreTaxVnd)} · [32]/[33] gồm 10% + 8%
+                    </div>
                   </div>
                   <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
                     <div className="text-[10.5px] text-[var(--muted)]">[40] Thuế GTGT còn phải nộp</div>
                     <div className="text-[14px] font-bold tnum text-[var(--rose)] mt-0.5">{formatMoney(vatReport.ct40PayableVnd)}</div>
-                    <div className="text-[10.5px] text-[var(--dim)] tnum">[36] Phát sinh: {formatMoney(vatReport.ct36PeriodNetVatVnd)}</div>
+                    <div className="text-[10.5px] text-[var(--dim)] tnum">
+                      [36]: {formatMoney(vatReport.ct36PeriodNetVatVnd)}
+                      {vatReport.ct37AdjustDecreaseVnd > 0 ? ` · +[37] ${formatMoney(vatReport.ct37AdjustDecreaseVnd)}` : ""}
+                      {vatReport.ct38AdjustIncreaseVnd > 0 ? ` · -[38] ${formatMoney(vatReport.ct38AdjustIncreaseVnd)}` : ""}
+                    </div>
                   </div>
                   <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
                     <div className="text-[10.5px] text-[var(--muted)]">[43] Khấu trừ chuyển kỳ sau</div>
@@ -1029,12 +1139,40 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
                       {formatMoney(vatReport.ct43NextPeriodCarryForwardVnd)}
                     </div>
                     <div className="text-[10.5px] text-[var(--dim)] tnum">
-                      {vatReport.nonCashWarningVnd > 0
-                        ? `Cảnh báo TM vượt ngưỡng: ${formatMoney(vatReport.nonCashWarningVnd)}`
-                        : "Sẵn sàng xuất XML HTKK"}
+                      {vatReport.nonCashWarningVnd > 0 && !vatReport.autoExcludeNonCashFromCt25
+                        ? `Cảnh báo TM chưa trừ: ${formatMoney(vatReport.nonCashWarningVnd)}`
+                        : "Sẵn sàng xuất XML HTKK 5.x"}
                     </div>
                   </div>
                 </div>
+
+                {/* Explicit 8% VAT Reduction Appendix Breakdown */}
+                {vatReport.sales8ReducedPreTaxVnd > 0 && (
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--sheet-bg)] p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                      <span className="font-semibold text-[var(--text)]">
+                        Phụ lục Chi tiết Doanh thu Giảm thuế GTGT 8% (NQ giảm 2% — tách khỏi nhóm 10% trong [32]/[33])
+                      </span>
+                      <span className="tnum text-[var(--green)] font-semibold">
+                        Thuế GTGT được giảm (2%): {formatMoney(vatReport.sales8VatSavedVnd)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] tnum text-[var(--muted)]">
+                      <div>
+                        Nhóm 8%: <strong className="text-[var(--text)]">{formatMoney(vatReport.sales8ReducedPreTaxVnd)}</strong> · VAT 8%:{" "}
+                        <strong className="text-[var(--amber)]">{formatMoney(vatReport.sales8ReducedVatVnd)}</strong> ({vatReport.sales8ReducedInvoiceCount} HĐ)
+                      </div>
+                      <div>
+                        Nhóm 10% thuần: <strong className="text-[var(--text)]">{formatMoney(vatReport.sales10OnlyPreTaxVnd)}</strong> · VAT 10%:{" "}
+                        <strong className="text-[var(--amber)]">{formatMoney(vatReport.sales10OnlyVatVnd)}</strong>
+                      </div>
+                      <div>
+                        Tổng gộp [32]/[33]: <strong className="text-[var(--text)]">{formatMoney(vatReport.ct32Sales10PreTaxVnd)}</strong> /{" "}
+                        <strong className="text-[var(--amber)]">{formatMoney(vatReport.ct33Sales10VatVnd)}</strong>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

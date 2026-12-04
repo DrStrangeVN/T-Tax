@@ -629,10 +629,11 @@ export async function exportArApAgingExcelBuffer(params: {
 }
 
 /**
- * Generates multi-sheet Vietnam VAS Financial Statements workbook:
+ * Generates multi-sheet Vietnam VAS Financial Statements workbook (4 sheets):
  * Sheet 1: B02-DN / B02-DNN (Income Statement)
  * Sheet 2: B01-DN / B01a-DNN (Balance Sheet)
- * Sheet 3: CDTK (Trial Balance)
+ * Sheet 3: B03-DN / B03-DNN (Cash Flow Statement — Direct Method)
+ * Sheet 4: CDTK (Trial Balance)
  */
 export async function exportFinancialStatementsExcelBuffer(params: {
   workspaceName: string
@@ -643,23 +644,40 @@ export async function exportFinancialStatementsExcelBuffer(params: {
 }): Promise<Buffer> {
   const wb = new ExcelJS.Workbook()
   wb.creator = "T-Tax"
+  const hasPrior = Boolean(params.report.compareDateFrom || params.report.compareDateTo)
+
+  const calcDeltaPct = (cur: number, prev: number | null | undefined): string => {
+    if (typeof prev !== "number" || prev === 0) return ""
+    const pct = ((cur - prev) / Math.abs(prev)) * 100
+    return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`
+  }
 
   // Sheet 1: B02-DN Income Statement
   const wsPl = wb.addWorksheet("B02-DN Ket qua KD")
   wsPl.addRow([`ĐƠN VỊ: ${params.workspaceName}`, "", `MST: ${params.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
   wsPl.addRow([`${params.report.incomeStatement.title.toUpperCase()} — Kỳ: ${params.periodLabel}`]).font = { bold: true, size: 13, name: "Arial" }
-  wsPl.addRow(["Đơn vị tính: VND"]).font = { italic: true, size: 10, name: "Arial" }
+  wsPl.addRow([
+    hasPrior
+      ? `Đơn vị tính: VND · Kỳ so sánh: ${params.report.compareDateFrom ?? "..."} → ${params.report.compareDateTo ?? "..."}`
+      : "Đơn vị tính: VND"
+  ]).font = { italic: true, size: 10, name: "Arial" }
   wsPl.addRow([])
-  const plHeader = wsPl.addRow(["Mã số", "Chỉ tiêu", "Tài khoản tham chiếu", "Kỳ này (VND)", "Kỳ trước (VND)"])
+  const plHeader = wsPl.addRow(
+    hasPrior
+      ? ["Mã số", "Chỉ tiêu", "Tài khoản tham chiếu", "Kỳ này (VND)", "Kỳ trước (VND)", "% Biến động"]
+      : ["Mã số", "Chỉ tiêu", "Tài khoản tham chiếu", "Kỳ này (VND)", "Kỳ trước (VND)"]
+  )
   styleHeaderRow(plHeader)
   for (const r of params.report.incomeStatement.rows) {
-    const row = wsPl.addRow([
+    const vals = [
       r.code,
       `${r.indent ? "   " : ""}${r.name}`,
       r.accountHint ?? "",
       r.amountVnd,
-      r.priorAmountVnd ?? ""
-    ])
+      r.priorAmountVnd ?? "",
+      ...(hasPrior ? [calcDeltaPct(r.amountVnd, r.priorAmountVnd)] : [])
+    ]
+    const row = wsPl.addRow(vals)
     setTextCell(row.getCell(1), r.code)
     setTextCell(row.getCell(3), r.accountHint ?? "")
     row.getCell(4).numFmt = "#,##0"
@@ -668,7 +686,9 @@ export async function exportFinancialStatementsExcelBuffer(params: {
   }
   wsPl.addRow([])
   wsPl.addRow(["", "Người lập biểu", "", "Kế toán trưởng", "Giám đốc / Đại diện pháp luật"]).font = { bold: true, size: 10, name: "Arial" }
-  wsPl.columns = [{ width: 10 }, { width: 48 }, { width: 18 }, { width: 20 }, { width: 20 }]
+  wsPl.columns = hasPrior
+    ? [{ width: 10 }, { width: 48 }, { width: 18 }, { width: 20 }, { width: 20 }, { width: 14 }]
+    : [{ width: 10 }, { width: 48 }, { width: 18 }, { width: 20 }, { width: 20 }]
 
   // Sheet 2: B01-DN Balance Sheet
   const wsBs = wb.addWorksheet("B01-DN Can doi KT")
@@ -676,20 +696,67 @@ export async function exportFinancialStatementsExcelBuffer(params: {
   wsBs.addRow([`${params.report.balanceSheet.title.toUpperCase()} — Tính đến: ${params.periodLabel}`]).font = { bold: true, size: 13, name: "Arial" }
   wsBs.addRow([`Trạng thái cân đối: ${params.report.balanceSheet.balanced ? "CÂN ĐỐI (Tài sản = Nguồn vốn)" : `CHÊNH LỆCH ${params.report.balanceSheet.diffVnd.toLocaleString("vi-VN")} VND`}`]).font = { italic: true, size: 10, name: "Arial" }
   wsBs.addRow([])
-  const bsHeader = wsBs.addRow(["Mã số", "Chỉ tiêu Tài sản / Nguồn vốn", "Tài khoản", "Số cuối kỳ (VND)"])
+  const bsHeader = wsBs.addRow(
+    hasPrior
+      ? ["Mã số", "Chỉ tiêu Tài sản / Nguồn vốn", "Tài khoản", "Số cuối kỳ (VND)", "Kỳ trước (VND)", "% Biến động"]
+      : ["Mã số", "Chỉ tiêu Tài sản / Nguồn vốn", "Tài khoản", "Số cuối kỳ (VND)"]
+  )
   styleHeaderRow(bsHeader)
   for (const r of [...params.report.balanceSheet.assetRows, ...params.report.balanceSheet.equityLiabilityRows]) {
-    const row = wsBs.addRow([r.code, `${r.indent ? "   " : ""}${r.name}`, r.accountHint ?? "", r.amountVnd])
+    const row = wsBs.addRow(
+      hasPrior
+        ? [r.code, `${r.indent ? "   " : ""}${r.name}`, r.accountHint ?? "", r.amountVnd, r.priorAmountVnd ?? "", calcDeltaPct(r.amountVnd, r.priorAmountVnd)]
+        : [r.code, `${r.indent ? "   " : ""}${r.name}`, r.accountHint ?? "", r.amountVnd]
+    )
     setTextCell(row.getCell(1), r.code)
     setTextCell(row.getCell(3), r.accountHint ?? "")
     row.getCell(4).numFmt = "#,##0"
+    if (hasPrior && typeof r.priorAmountVnd === "number") row.getCell(5).numFmt = "#,##0"
     if (r.isTotal || r.isSubtotal) row.font = { bold: true, name: "Arial" }
   }
   wsBs.addRow([])
   wsBs.addRow(["", "Người lập biểu", "Kế toán trưởng", "Giám đốc"]).font = { bold: true, size: 10, name: "Arial" }
-  wsBs.columns = [{ width: 10 }, { width: 52 }, { width: 18 }, { width: 22 }]
+  wsBs.columns = hasPrior
+    ? [{ width: 10 }, { width: 52 }, { width: 18 }, { width: 22 }, { width: 20 }, { width: 14 }]
+    : [{ width: 10 }, { width: 52 }, { width: 18 }, { width: 22 }]
 
-  // Sheet 3: Trial Balance (CDTK)
+  // Sheet 3: B03-DN Cash Flow Statement (Direct Method)
+  const wsCf = wb.addWorksheet("B03-DN Luu chuyen TT")
+  const cf = params.report.cashFlowStatement
+  wsCf.addRow([`ĐƠN VỊ: ${params.workspaceName}`, "", `MST: ${params.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
+  wsCf.addRow([`${cf.title.toUpperCase()} — Kỳ: ${params.periodLabel}`]).font = { bold: true, size: 13, name: "Arial" }
+  wsCf.addRow([
+    `Đối chiếu tiền cuối kỳ với B01-DN [110]: ${cf.reconciled ? "KHỚP TUYỆT ĐỐI" : `LỆCH ${(cf.closingCashVnd - cf.balanceSheetCashVnd).toLocaleString("vi-VN")} VND`}`
+  ]).font = { italic: true, size: 10, name: "Arial" }
+  wsCf.addRow([])
+  const cfHeader = wsCf.addRow(
+    hasPrior
+      ? ["Mã số", "Chỉ tiêu Lưu chuyển tiền tệ", "TK đối ứng", "Kỳ này (VND)", "Kỳ trước (VND)", "% Biến động"]
+      : ["Mã số", "Chỉ tiêu Lưu chuyển tiền tệ", "TK đối ứng", "Kỳ này (VND)", "Kỳ trước (VND)"]
+  )
+  styleHeaderRow(cfHeader)
+  for (const r of cf.rows) {
+    const row = wsCf.addRow([
+      r.code,
+      `${r.indent ? "   " : ""}${r.name}`,
+      r.accountHint ?? "",
+      r.amountVnd,
+      r.priorAmountVnd ?? "",
+      ...(hasPrior ? [calcDeltaPct(r.amountVnd, r.priorAmountVnd)] : [])
+    ])
+    setTextCell(row.getCell(1), r.code)
+    setTextCell(row.getCell(3), r.accountHint ?? "")
+    row.getCell(4).numFmt = "#,##0"
+    if (typeof r.priorAmountVnd === "number") row.getCell(5).numFmt = "#,##0"
+    if (r.isTotal || r.isSubtotal) row.font = { bold: true, name: "Arial" }
+  }
+  wsCf.addRow([])
+  wsCf.addRow(["", "Người lập biểu", "", "Kế toán trưởng", "Giám đốc / Đại diện pháp luật"]).font = { bold: true, size: 10, name: "Arial" }
+  wsCf.columns = hasPrior
+    ? [{ width: 10 }, { width: 54 }, { width: 18 }, { width: 20 }, { width: 20 }, { width: 14 }]
+    : [{ width: 10 }, { width: 54 }, { width: 18 }, { width: 20 }, { width: 20 }]
+
+  // Sheet 4: Trial Balance (CDTK)
   const wsTb = wb.addWorksheet("CDTK Can doi TK")
   wsTb.addRow([`BẢNG CÂN ĐỐI TÀI KHOẢN — ${params.workspaceName} (MST: ${params.workspaceTaxCode})`]).font = { bold: true, size: 12, name: "Arial" }
   wsTb.addRow([])
@@ -717,6 +784,132 @@ export async function exportFinancialStatementsExcelBuffer(params: {
     for (const c of [3, 4, 5, 6, 7, 8]) tot.getCell(c).numFmt = "#,##0"
   }
   wsTb.columns = [{ width: 13 }, { width: 38 }, { width: 16 }, { width: 16 }, { width: 16 }, { width: 16 }, { width: 16 }, { width: 16 }]
+
+  return Buffer.from(await wb.xlsx.writeBuffer())
+}
+
+/**
+ * Generates official Vietnam Cash Book (S07-DN — Sổ Quỹ Tiền mặt)
+ * or Bank Deposit Book (S08-DN — Sổ Tiền gửi Ngân hàng) Excel workbook.
+ */
+export async function exportCashBankBookExcelBuffer(params: {
+  kind: "cash_s07" | "bank_s08"
+  workspaceName: string
+  workspaceTaxCode: string
+  periodLabel: string
+  accountPrefix: string
+  openingBalance: number
+  closingBalance: number
+  rows: AccountLedgerRow[]
+}): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook()
+  wb.creator = "T-Tax"
+  const isCash = params.kind === "cash_s07"
+  const ws = wb.addWorksheet(isCash ? "S07-DN So quy tien mat" : "S08-DN So tien gui NH")
+
+  ws.addRow([`ĐƠN VỊ: ${params.workspaceName}`, "", "", `MST: ${params.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
+  ws.addRow([
+    isCash
+      ? `SỔ QUỸ TIỀN MẶT (MẪU SỐ S07-DN — TK ${params.accountPrefix}) — Kỳ: ${params.periodLabel}`
+      : `SỔ TIỀN GỬI NGÂN HÀNG (MẪU SỐ S08-DN — TK ${params.accountPrefix}) — Kỳ: ${params.periodLabel}`
+  ]).font = { bold: true, size: 13, name: "Arial" }
+  ws.addRow(["Đơn vị tính: VND"]).font = { italic: true, size: 10, name: "Arial" }
+  ws.addRow([])
+
+  const header = ws.addRow(
+    isCash
+      ? ["Ngày ghi sổ", "Số CT Thu", "Số CT Chi", "Diễn giải", "TK đối ứng", "Thu (Nợ)", "Chi (Có)", "Tồn quỹ (VND)"]
+      : ["Ngày ghi sổ", "Số hiệu CT", "Diễn giải", "TK đối ứng", "Gửi vào (Nợ)", "Rút ra (Có)", "Còn lại (VND)"]
+  )
+  styleHeaderRow(header)
+
+  const openRow = ws.addRow(
+    isCash
+      ? ["", "", "", "Số dư đầu kỳ", "", "", "", params.openingBalance]
+      : ["", "", "Số dư đầu kỳ", "", "", "", params.openingBalance]
+  )
+  openRow.font = { bold: true, italic: true, name: "Arial" }
+  openRow.getCell(isCash ? 8 : 7).numFmt = "#,##0"
+
+  const firstDataRow = openRow.number + 1
+  for (const r of params.rows) {
+    if (isCash) {
+      const row = ws.addRow([
+        r.voucherDate,
+        r.debitAmount > 0 ? r.voucherNo : "",
+        r.creditAmount > 0 ? r.voucherNo : "",
+        r.description,
+        r.counterAccount,
+        r.debitAmount,
+        r.creditAmount,
+        r.runningBalance
+      ])
+      setTextCell(row.getCell(2), r.debitAmount > 0 ? r.voucherNo : "")
+      setTextCell(row.getCell(3), r.creditAmount > 0 ? r.voucherNo : "")
+      setTextCell(row.getCell(5), r.counterAccount)
+      for (const c of [6, 7, 8]) row.getCell(c).numFmt = "#,##0"
+    } else {
+      const row = ws.addRow([
+        r.voucherDate,
+        r.voucherNo,
+        r.description,
+        r.counterAccount,
+        r.debitAmount,
+        r.creditAmount,
+        r.runningBalance
+      ])
+      setTextCell(row.getCell(2), r.voucherNo)
+      setTextCell(row.getCell(4), r.counterAccount)
+      for (const c of [5, 6, 7]) row.getCell(c).numFmt = "#,##0"
+    }
+  }
+
+  const lastDataRow = firstDataRow + params.rows.length - 1
+  if (params.rows.length > 0) {
+    const totRow = ws.addRow(
+      isCash
+        ? [
+            "",
+            "",
+            "",
+            "Cộng số phát sinh trong kỳ",
+            "",
+            { formula: `SUM(F${firstDataRow}:F${lastDataRow})` },
+            { formula: `SUM(G${firstDataRow}:G${lastDataRow})` },
+            ""
+          ]
+        : [
+            "",
+            "",
+            "Cộng số phát sinh trong kỳ",
+            "",
+            { formula: `SUM(E${firstDataRow}:E${lastDataRow})` },
+            { formula: `SUM(F${firstDataRow}:F${lastDataRow})` },
+            ""
+          ]
+    )
+    totRow.font = { bold: true, name: "Arial" }
+    for (const c of isCash ? [6, 7] : [5, 6]) totRow.getCell(c).numFmt = "#,##0"
+  }
+
+  const closeRow = ws.addRow(
+    isCash
+      ? ["", "", "", "Số dư cuối kỳ", "", "", "", params.closingBalance]
+      : ["", "", "Số dư cuối kỳ", "", "", "", params.closingBalance]
+  )
+  closeRow.font = { bold: true, name: "Arial" }
+  closeRow.getCell(isCash ? 8 : 7).numFmt = "#,##0"
+
+  ws.addRow([])
+  ws.addRow(
+    isCash
+      ? ["", "Người ghi sổ", "", "Thủ quỹ", "", "Kế toán trưởng", "", "Giám đốc"]
+      : ["", "Người ghi sổ", "", "Kế toán trưởng", "", "Giám đốc"]
+  ).font = { bold: true, size: 10, name: "Arial" }
+
+  ws.columns = isCash
+    ? [{ width: 13 }, { width: 15 }, { width: 15 }, { width: 42 }, { width: 12 }, { width: 16 }, { width: 16 }, { width: 18 }]
+    : [{ width: 13 }, { width: 16 }, { width: 44 }, { width: 12 }, { width: 16 }, { width: 16 }, { width: 18 }]
 
   return Buffer.from(await wb.xlsx.writeBuffer())
 }

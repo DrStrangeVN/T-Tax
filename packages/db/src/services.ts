@@ -14,6 +14,7 @@ import {
   exportAccountLedgerExcelBuffer,
   exportArApAgingExcelBuffer,
   exportBatchXmlExcelBuffer,
+  exportCashBankBookExcelBuffer,
   exportFastBravoExcelBuffer,
   exportFinancialStatementsExcelBuffer,
   exportGeneralJournalExcelBuffer,
@@ -54,6 +55,7 @@ import {
   type BankDetails,
   type BankMatchItem,
   type BatchAnalyzeProgressEvent,
+  type CashJournalLineInput,
   type CashflowAnalytics,
   type CopilotAttachmentInput,
   type CopilotExtractedBillDraft,
@@ -2201,7 +2203,7 @@ export class TTaxService {
 
   getTrialBalance(
     workspaceId: string,
-    opts: { dateFrom?: string; dateTo?: string; excludePostedBy?: string } = {}
+    opts: { dateFrom?: string; dateTo?: string; excludePostedBy?: string; excludeClosing911?: boolean } = {}
   ) {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
     if (!ws) return []
@@ -2259,6 +2261,9 @@ export class TTaxService {
     if (opts.excludePostedBy) {
       conds.push("je.posted_by != ?")
       baseParams.push(opts.excludePostedBy)
+    }
+    if (opts.excludeClosing911) {
+      conds.push("NOT (jl.debit_account LIKE '911%' OR jl.credit_account LIKE '911%')")
     }
     const whereSql = conds.join(" AND ")
     const dateFrom = opts.dateFrom || ""
@@ -2325,34 +2330,87 @@ export class TTaxService {
     return out.sort((a, b) => a.code.localeCompare(b.code))
   }
 
+  private getCashJournalLines(
+    workspaceId: string,
+    regime: AccountingRegime,
+    opts: { dateFrom?: string; dateTo?: string } = {}
+  ): CashJournalLineInput[] {
+    const conds = ["je.workspace_id = ?"]
+    const params: unknown[] = [workspaceId]
+    if (regime === "HKD_2026") {
+      conds.push("(jl.debit_account LIKE 'S4-TM%' OR jl.debit_account LIKE 'S4-NH%' OR jl.credit_account LIKE 'S4-TM%' OR jl.credit_account LIKE 'S4-NH%')")
+    } else {
+      conds.push(
+        "(jl.debit_account LIKE '111%' OR jl.debit_account LIKE '112%' OR jl.debit_account LIKE '113%' OR jl.credit_account LIKE '111%' OR jl.credit_account LIKE '112%' OR jl.credit_account LIKE '113%')"
+      )
+    }
+    if (opts.dateFrom) {
+      conds.push("je.voucher_date >= ?")
+      params.push(opts.dateFrom)
+    }
+    if (opts.dateTo) {
+      conds.push("je.voucher_date <= ?")
+      params.push(opts.dateTo)
+    }
+    return this.sqlite
+      .prepare(
+        `SELECT jl.debit_account AS debitAccount, jl.credit_account AS creditAccount, jl.amount_vnd AS amountVnd
+         FROM journal_lines jl
+         JOIN journal_entries je ON jl.entry_id = je.id
+         WHERE ${conds.join(" AND ")}`
+      )
+      .all(...params) as CashJournalLineInput[]
+  }
+
   getFinancialStatements(
     workspaceId: string,
     opts: { dateFrom?: string; dateTo?: string; compareDateFrom?: string; compareDateTo?: string } = {}
   ): FinancialStatementsReport {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
     if (!ws) throw new Error("Workspace không tồn tại.")
+    const regime = ws.accountingRegime as AccountingRegime
     const fullTb = this.getTrialBalance(workspaceId, { dateFrom: opts.dateFrom, dateTo: opts.dateTo })
+    // Exclude only lines touching TK 911 so TK 821 CIT accrual remains visible on B02-DN [51]/[60] after 911 closing
     const plTb = this.getTrialBalance(workspaceId, {
       dateFrom: opts.dateFrom,
       dateTo: opts.dateTo,
-      excludePostedBy: "period_closing"
+      excludeClosing911: true
     })
-    const priorPlTb =
-      opts.compareDateFrom || opts.compareDateTo
-        ? this.getTrialBalance(workspaceId, {
-            dateFrom: opts.compareDateFrom,
-            dateTo: opts.compareDateTo,
-            excludePostedBy: "period_closing"
-          })
-        : undefined
+    const cashLines = this.getCashJournalLines(workspaceId, regime, { dateFrom: opts.dateFrom, dateTo: opts.dateTo })
+
+    const hasCompare = Boolean(opts.compareDateFrom || opts.compareDateTo)
+    const priorFullTb = hasCompare
+      ? this.getTrialBalance(workspaceId, {
+          dateFrom: opts.compareDateFrom,
+          dateTo: opts.compareDateTo
+        })
+      : undefined
+    const priorPlTb = hasCompare
+      ? this.getTrialBalance(workspaceId, {
+          dateFrom: opts.compareDateFrom,
+          dateTo: opts.compareDateTo,
+          excludeClosing911: true
+        })
+      : undefined
+    const priorCashLines = hasCompare
+      ? this.getCashJournalLines(workspaceId, regime, {
+          dateFrom: opts.compareDateFrom,
+          dateTo: opts.compareDateTo
+        })
+      : undefined
 
     return computeFinancialStatements({
-      regime: ws.accountingRegime as AccountingRegime,
+      regime,
       trialBalance: fullTb,
       plTrialBalance: plTb,
+      priorTrialBalance: priorFullTb,
       priorPlTrialBalance: priorPlTb,
+      cashJournalLines: cashLines,
+      priorCashJournalLines: priorCashLines,
       dateFrom: opts.dateFrom,
-      dateTo: opts.dateTo
+      dateTo: opts.dateTo,
+      compareDateFrom: opts.compareDateFrom,
+      compareDateTo: opts.compareDateTo
     })
   }
 
@@ -2375,9 +2433,11 @@ export class TTaxService {
     }
     this.assertNotLocked(ws.lockDate, input.voucherDate)
 
-    // Compute unclosed balances on revenue (511*, 515*, 711*) & expense (521*, 632*, 635*, 641*, 642*, 811*, 821*) in period
+    // Compute unclosed balances on revenue (511*, 515*, 711*) & expense (521*, 632*, 635*, 641*, 642*, 811*, 821*) in period.
+    // Handles both normal AND reverse/negative balances so every class 5-8 account zeroes out cleanly.
     const tb = this.getTrialBalance(workspaceId, { dateFrom: input.dateFrom, dateTo: input.dateTo || input.voucherDate })
-    const lines: Array<{ debitAccount: string; creditAccount: string; amountVnd: number; description: string }> = []
+    const closingLines: Array<{ debitAccount: string; creditAccount: string; amountVnd: number; description: string }> = []
+    const citAccrualLines: Array<{ debitAccount: string; creditAccount: string; amountVnd: number; description: string }> = []
     let revenueClosedVnd = 0
     let expenseClosedVnd = 0
     let existingCitVnd = 0
@@ -2387,43 +2447,73 @@ export class TTaxService {
       if (code.startsWith("911")) continue
       const netCr = row.periodCredit - row.periodDebit
       const netDr = row.periodDebit - row.periodCredit
+      if (netCr === 0) continue
 
-      if ((code.startsWith("511") || code.startsWith("515") || code.startsWith("711")) && netCr > 0) {
-        lines.push({
-          debitAccount: code,
-          creditAccount: "911",
-          amountVnd: netCr,
-          description: `Kết chuyển doanh thu / thu nhập TK ${code} sang 911`
-        })
-        revenueClosedVnd += netCr
+      if (code.startsWith("511") || code.startsWith("515") || code.startsWith("711")) {
+        if (netCr > 0) {
+          closingLines.push({
+            debitAccount: code,
+            creditAccount: "911",
+            amountVnd: netCr,
+            description: `Kết chuyển doanh thu / thu nhập TK ${code} sang 911`
+          })
+          revenueClosedVnd += netCr
+        } else {
+          closingLines.push({
+            debitAccount: "911",
+            creditAccount: code,
+            amountVnd: netDr,
+            description: `Kết chuyển điều chỉnh giảm doanh thu / thu nhập TK ${code} sang 911`
+          })
+          revenueClosedVnd -= netDr
+        }
       } else if (
-        (code.startsWith("521") ||
-          code.startsWith("632") ||
-          code.startsWith("635") ||
-          code.startsWith("641") ||
-          code.startsWith("642") ||
-          code.startsWith("811")) &&
-        netDr > 0
+        code.startsWith("521") ||
+        code.startsWith("632") ||
+        code.startsWith("635") ||
+        code.startsWith("641") ||
+        code.startsWith("642") ||
+        code.startsWith("811")
       ) {
-        lines.push({
-          debitAccount: "911",
-          creditAccount: code,
-          amountVnd: netDr,
-          description: `Kết chuyển chi phí TK ${code} sang 911`
-        })
-        expenseClosedVnd += netDr
-      } else if (code.startsWith("821") && netDr > 0) {
-        existingCitVnd += netDr
-        lines.push({
-          debitAccount: "911",
-          creditAccount: code,
-          amountVnd: netDr,
-          description: `Kết chuyển chi phí thuế TNDN TK ${code} sang 911`
-        })
+        if (netDr > 0) {
+          closingLines.push({
+            debitAccount: "911",
+            creditAccount: code,
+            amountVnd: netDr,
+            description: `Kết chuyển chi phí TK ${code} sang 911`
+          })
+          expenseClosedVnd += netDr
+        } else {
+          closingLines.push({
+            debitAccount: code,
+            creditAccount: "911",
+            amountVnd: netCr,
+            description: `Kết chuyển hoàn nhập / điều chỉnh giảm chi phí TK ${code} sang 911`
+          })
+          expenseClosedVnd -= netCr
+        }
+      } else if (code.startsWith("821")) {
+        if (netDr > 0) {
+          existingCitVnd += netDr
+          closingLines.push({
+            debitAccount: "911",
+            creditAccount: code,
+            amountVnd: netDr,
+            description: `Kết chuyển chi phí thuế TNDN TK ${code} sang 911`
+          })
+        } else {
+          existingCitVnd -= netCr
+          closingLines.push({
+            debitAccount: code,
+            creditAccount: "911",
+            amountVnd: netCr,
+            description: `Kết chuyển hoàn nhập chi phí thuế TNDN TK ${code} sang 911`
+          })
+        }
       }
     }
 
-    if (lines.length === 0) {
+    if (closingLines.length === 0) {
       return {
         posted: false,
         revenueClosedVnd: 0,
@@ -2441,13 +2531,15 @@ export class TTaxService {
     if (input.accrueCit && pbt > 0 && existingCitVnd === 0 && citRate > 0) {
       citAccruedVnd = Math.round((pbt * citRate) / 100)
       if (citAccruedVnd > 0) {
-        lines.push({
+        // Record CIT accrual (Nợ 821 / Có 3334) as a separate journal entry (postedBy = "cit_accrual")
+        // so it remains distinct from 911 closing transfers and accurately populates B02-DN [51] & [60].
+        citAccrualLines.push({
           debitAccount: "821",
           creditAccount: "3334",
           amountVnd: citAccruedVnd,
           description: `Trích chi phí thuế TNDN hiện hành (${citRate}%)`
         })
-        lines.push({
+        closingLines.push({
           debitAccount: "911",
           creditAccount: "821",
           amountVnd: citAccruedVnd,
@@ -2458,14 +2550,14 @@ export class TTaxService {
 
     const netProfitVnd = pbt - existingCitVnd - citAccruedVnd
     if (netProfitVnd > 0) {
-      lines.push({
+      closingLines.push({
         debitAccount: "911",
         creditAccount: "421",
         amountVnd: netProfitVnd,
         description: "Kết chuyển lãi sau thuế chưa phân phối"
       })
     } else if (netProfitVnd < 0) {
-      lines.push({
+      closingLines.push({
         debitAccount: "421",
         creditAccount: "911",
         amountVnd: Math.abs(netProfitVnd),
@@ -2473,9 +2565,45 @@ export class TTaxService {
       })
     }
 
+    const ym = input.voucherDate.slice(0, 7).replace("-", "")
     const entryId = randomUUID()
-    const voucherNo = `KC-911-${input.voucherDate.slice(0, 7).replace("-", "")}-${entryId.slice(0, 4).toUpperCase()}`
+    const voucherNo = `KC-911-${ym}-${entryId.slice(0, 4).toUpperCase()}`
+    let citEntryId: string | undefined
+    let citVoucherNo: string | undefined
+
     this.db.transaction((trx) => {
+      if (citAccrualLines.length > 0) {
+        citEntryId = randomUUID()
+        citVoucherNo = `TNDN-${ym}-${citEntryId.slice(0, 4).toUpperCase()}`
+        trx
+          .insert(schema.journalEntries)
+          .values({
+            id: citEntryId,
+            workspaceId,
+            transactionId: null,
+            voucherNo: citVoucherNo,
+            voucherDate: input.voucherDate,
+            description: `Trích chi phí thuế TNDN hiện hành (${citRate}%) đến ${input.voucherDate}`,
+            status: "posted",
+            postedBy: "cit_accrual"
+          })
+          .run()
+
+        for (const ln of citAccrualLines) {
+          trx
+            .insert(schema.journalLines)
+            .values({
+              id: randomUUID(),
+              entryId: citEntryId,
+              debitAccount: ln.debitAccount,
+              creditAccount: ln.creditAccount,
+              amountVnd: ln.amountVnd,
+              description: ln.description
+            })
+            .run()
+        }
+      }
+
       trx
         .insert(schema.journalEntries)
         .values({
@@ -2490,7 +2618,7 @@ export class TTaxService {
         })
         .run()
 
-      for (const ln of lines) {
+      for (const ln of closingLines) {
         trx
           .insert(schema.journalLines)
           .values({
@@ -2509,17 +2637,26 @@ export class TTaxService {
       posted: true,
       voucherNo,
       entryId,
+      citVoucherNo,
+      citEntryId,
       revenueClosedVnd,
       expenseClosedVnd,
       citAccruedVnd,
       netProfitVnd,
-      lineCount: lines.length
+      lineCount: citAccrualLines.length + closingLines.length
     }
   }
 
   getVatDeclaration01(
     workspaceId: string,
-    opts: { dateFrom?: string; dateTo?: string; priorCarryForwardVnd?: number } = {}
+    opts: {
+      dateFrom?: string
+      dateTo?: string
+      priorCarryForwardVnd?: number
+      autoExcludeNonCashFromCt25?: boolean
+      ct37AdjustDecreaseVnd?: number
+      ct38AdjustIncreaseVnd?: number
+    } = {}
   ): VatDeclaration01Report {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
     if (!ws) throw new Error("Workspace không tồn tại.")
@@ -2532,6 +2669,34 @@ export class TTaxService {
       priorCarry = Number.isFinite(savedCarry) && savedCarry > 0 ? Math.round(savedCarry) : 0
     } else if (Number.isFinite(priorCarry) && priorCarry >= 0) {
       this.setSetting(workspaceId, "vat_prior_carry_forward_vnd", String(Math.round(priorCarry)), "Thuế GTGT khấu trừ kỳ trước [22]")
+    }
+
+    let autoExcludeNonCash = opts.autoExcludeNonCashFromCt25
+    if (autoExcludeNonCash === undefined) {
+      autoExcludeNonCash = settingsMap.vat_exclude_non_cash_ct25 === "1"
+    } else {
+      this.setSetting(
+        workspaceId,
+        "vat_exclude_non_cash_ct25",
+        autoExcludeNonCash ? "1" : "0",
+        "Tự động loại VAT đầu vào tiền mặt vượt ngưỡng khỏi [25]"
+      )
+    }
+
+    let ct37 = opts.ct37AdjustDecreaseVnd
+    if (ct37 === undefined) {
+      const saved37 = Number(settingsMap.vat_adjust_decrease_37_vnd ?? 0)
+      ct37 = Number.isFinite(saved37) && saved37 > 0 ? Math.round(saved37) : 0
+    } else if (Number.isFinite(ct37) && ct37 >= 0) {
+      this.setSetting(workspaceId, "vat_adjust_decrease_37_vnd", String(Math.round(ct37)), "Điều chỉnh giảm GTGT khấu trừ kỳ trước [37]")
+    }
+
+    let ct38 = opts.ct38AdjustIncreaseVnd
+    if (ct38 === undefined) {
+      const saved38 = Number(settingsMap.vat_adjust_increase_38_vnd ?? 0)
+      ct38 = Number.isFinite(saved38) && saved38 > 0 ? Math.round(saved38) : 0
+    } else if (Number.isFinite(ct38) && ct38 >= 0) {
+      this.setSetting(workspaceId, "vat_adjust_increase_38_vnd", String(Math.round(ct38)), "Điều chỉnh tăng GTGT khấu trừ kỳ trước [38]")
     }
 
     const conds = [eq(schema.transactions.workspaceId, workspaceId)]
@@ -2547,7 +2712,10 @@ export class TTaxService {
         convertedTotalVnd: schema.transactions.convertedTotalVnd,
         vatRateCode: schema.transactions.vatRateCode,
         issuedAt: schema.transactions.issuedAt,
-        paymentMethod: schema.transactions.paymentMethod
+        paymentMethod: schema.transactions.paymentMethod,
+        invoiceNumber: schema.transactions.invoiceNumber,
+        merchant: schema.transactions.merchant,
+        name: schema.transactions.name
       })
       .from(schema.transactions)
       .where(and(...conds))
@@ -2567,6 +2735,9 @@ export class TTaxService {
       year: refYear,
       periodNumber,
       priorCarryForwardVnd: priorCarry,
+      autoExcludeNonCashFromCt25: autoExcludeNonCash,
+      ct37AdjustDecreaseVnd: ct37,
+      ct38AdjustIncreaseVnd: ct38,
       nonCashThresholdOverrideVnd: this.getNonCashThresholdOverride(workspaceId),
       transactions: txs
     })
@@ -2574,7 +2745,14 @@ export class TTaxService {
 
   exportHtkk01GtgtXml(
     workspaceId: string,
-    opts: { dateFrom?: string; dateTo?: string; priorCarryForwardVnd?: number } = {}
+    opts: {
+      dateFrom?: string
+      dateTo?: string
+      priorCarryForwardVnd?: number
+      autoExcludeNonCashFromCt25?: boolean
+      ct37AdjustDecreaseVnd?: number
+      ct38AdjustIncreaseVnd?: number
+    } = {}
   ) {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
     if (!ws) throw new Error("Workspace không tồn tại.")
@@ -2589,12 +2767,12 @@ export class TTaxService {
 
   async exportFinancialStatementsExcel(
     workspaceId: string,
-    opts: { dateFrom?: string; dateTo?: string } = {}
+    opts: { dateFrom?: string; dateTo?: string; compareDateFrom?: string; compareDateTo?: string } = {}
   ) {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
     if (!ws) throw new Error("Workspace không tồn tại.")
     const report = this.getFinancialStatements(workspaceId, opts)
-    const trialBalance = this.getTrialBalance(workspaceId, opts)
+    const trialBalance = this.getTrialBalance(workspaceId, { dateFrom: opts.dateFrom, dateTo: opts.dateTo })
     const periodLabel = `${opts.dateFrom ?? "Dau_ky"}_${opts.dateTo ?? new Date().toISOString().slice(0, 10)}`
     return {
       filename: `bctc_${ws.taxCode}_${periodLabel}.xlsx`,
@@ -2604,6 +2782,130 @@ export class TTaxService {
         periodLabel,
         report,
         trialBalance
+      })
+    }
+  }
+
+  getCashOrBankBook(
+    workspaceId: string,
+    kind: "cash_s07" | "bank_s08",
+    opts: { dateFrom?: string; dateTo?: string } = {}
+  ) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    const isHkd = ws?.accountingRegime === "HKD_2026"
+    const accountPrefix = isHkd
+      ? kind === "cash_s07"
+        ? "S4-TM"
+        : "S4-NH"
+      : kind === "cash_s07"
+        ? "111"
+        : "112"
+    if (!ws) {
+      return {
+        kind,
+        accountPrefix,
+        openingBalance: 0,
+        rows: [] as AccountLedgerRow[],
+        totalDebit: 0,
+        totalCredit: 0,
+        closingBalance: 0
+      }
+    }
+
+    let openingBalance = 0
+    for (const ob of this.listOpeningBalances(workspaceId)) {
+      if (ob.accountCode === accountPrefix || ob.accountCode.startsWith(accountPrefix)) {
+        openingBalance += ob.openingDebit - ob.openingCredit
+      }
+    }
+
+    const likePattern = `${accountPrefix}%`
+    const rawLines = this.sqlite
+      .prepare(
+        `SELECT je.id AS entryId, je.voucher_no AS voucherNo, je.voucher_date AS voucherDate,
+                COALESCE(NULLIF(jl.description, ''), je.description) AS description,
+                je.transaction_id AS transactionId,
+                jl.debit_account AS debitAccount, jl.credit_account AS creditAccount, jl.amount_vnd AS amountVnd
+         FROM journal_lines jl
+         JOIN journal_entries je ON jl.entry_id = je.id
+         WHERE je.workspace_id = ? AND (jl.debit_account LIKE ? OR jl.credit_account LIKE ?)
+         ORDER BY je.voucher_date ASC, je.voucher_no ASC`
+      )
+      .all(workspaceId, likePattern, likePattern) as Array<{
+        entryId: string
+        voucherNo: string
+        voucherDate: string
+        description: string
+        transactionId: string | null
+        debitAccount: string
+        creditAccount: string
+        amountVnd: number
+      }>
+
+    const rows: AccountLedgerRow[] = []
+    let running = openingBalance
+    let totalDebit = 0
+    let totalCredit = 0
+
+    for (const ln of rawLines) {
+      if (opts.dateTo && ln.voucherDate > opts.dateTo) continue
+      const drMatches = ln.debitAccount === accountPrefix || ln.debitAccount.startsWith(accountPrefix)
+      const crMatches = ln.creditAccount === accountPrefix || ln.creditAccount.startsWith(accountPrefix)
+      const drAmt = drMatches ? Number(ln.amountVnd ?? 0) : 0
+      const crAmt = crMatches ? Number(ln.amountVnd ?? 0) : 0
+      if (opts.dateFrom && ln.voucherDate < opts.dateFrom) {
+        openingBalance += drAmt - crAmt
+        running = openingBalance
+        continue
+      }
+      running += drAmt - crAmt
+      totalDebit += drAmt
+      totalCredit += crAmt
+      rows.push({
+        entryId: ln.entryId,
+        voucherNo: ln.voucherNo,
+        voucherDate: ln.voucherDate,
+        description: ln.description,
+        counterAccount: drMatches && !crMatches ? ln.creditAccount : crMatches && !drMatches ? ln.debitAccount : `${ln.debitAccount}/${ln.creditAccount}`,
+        debitAmount: drAmt,
+        creditAmount: crAmt,
+        runningBalance: running,
+        transactionId: ln.transactionId
+      })
+    }
+
+    return {
+      kind,
+      accountPrefix,
+      openingBalance,
+      rows,
+      totalDebit,
+      totalCredit,
+      closingBalance: openingBalance + totalDebit - totalCredit
+    }
+  }
+
+  async exportCashBankBookExcel(
+    workspaceId: string,
+    kind: "cash_s07" | "bank_s08",
+    opts: { dateFrom?: string; dateTo?: string } = {}
+  ) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const book = this.getCashOrBankBook(workspaceId, kind, opts)
+    const periodLabel = `${opts.dateFrom ?? "Dau_ky"}_${opts.dateTo ?? new Date().toISOString().slice(0, 10)}`
+    const prefix = kind === "cash_s07" ? "so_quy_tien_mat_S07" : "so_tien_gui_nh_S08"
+    return {
+      filename: `${prefix}_${ws.taxCode}_${periodLabel}.xlsx`,
+      buffer: await exportCashBankBookExcelBuffer({
+        kind,
+        workspaceName: ws.name,
+        workspaceTaxCode: ws.taxCode,
+        periodLabel,
+        accountPrefix: book.accountPrefix,
+        openingBalance: book.openingBalance,
+        closingBalance: book.closingBalance,
+        rows: book.rows
       })
     }
   }

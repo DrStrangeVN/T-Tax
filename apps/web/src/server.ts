@@ -431,6 +431,7 @@ app.post("/api/rpc", async (c) => {
       case "exportHtkk01GtgtXml":
       case "exportFinancialStatementsExcel":
       case "exportGeneralJournalExcel":
+      case "exportCashBankBookExcel":
       case "exportBackupZip":
       case "restoreBackupZip":
         return c.json({ error: "Use binary download/upload endpoints", endpoint: body.method.includes("Backup") ? "/api/backup/export or /api/backup/restore" : body.method === "exportReport" ? "/api/export" : "/api/export-custom" }, 422)
@@ -589,7 +590,16 @@ app.post("/api/export", async (c) => {
 
 app.post("/api/export-custom", async (c) => {
   const body = (await c.req.json()) as {
-    type: "ledger" | "hkd" | "batch_xml" | "aging" | "vat01_xml" | "financial_statements" | "general_journal"
+    type:
+      | "ledger"
+      | "hkd"
+      | "batch_xml"
+      | "aging"
+      | "vat01_xml"
+      | "financial_statements"
+      | "general_journal"
+      | "cash_s07"
+      | "bank_s08"
     workspaceId?: string
     accountCode?: string
     sectorCode?: never
@@ -597,6 +607,9 @@ app.post("/api/export-custom", async (c) => {
     items?: never
     asOfDate?: string
     priorCarryForwardVnd?: number
+    autoExcludeNonCashFromCt25?: boolean
+    ct37AdjustDecreaseVnd?: number
+    ct38AdjustIncreaseVnd?: number
   }
   const res =
     body.type === "ledger"
@@ -608,13 +621,18 @@ app.post("/api/export-custom", async (c) => {
           : body.type === "vat01_xml"
             ? service.exportHtkk01GtgtXml(body.workspaceId!, {
                 ...(body.filters as Record<string, unknown> | undefined),
-                priorCarryForwardVnd: body.priorCarryForwardVnd
+                priorCarryForwardVnd: body.priorCarryForwardVnd,
+                autoExcludeNonCashFromCt25: body.autoExcludeNonCashFromCt25,
+                ct37AdjustDecreaseVnd: body.ct37AdjustDecreaseVnd,
+                ct38AdjustIncreaseVnd: body.ct38AdjustIncreaseVnd
               })
             : body.type === "financial_statements"
               ? await service.exportFinancialStatementsExcel(body.workspaceId!, body.filters)
               : body.type === "general_journal"
                 ? await service.exportGeneralJournalExcel(body.workspaceId!, body.filters)
-                : await service.exportBatchXmlExcel(body.items!)
+                : body.type === "cash_s07" || body.type === "bank_s08"
+                  ? await service.exportCashBankBookExcel(body.workspaceId!, body.type, body.filters)
+                  : await service.exportBatchXmlExcel(body.items!)
   return new Response(new Uint8Array(res.buffer), {
     headers: {
       "Content-Type": "application/octet-stream",

@@ -85,7 +85,9 @@ test("T-Tax macOS Desktop E2E: Liquid Glass UI, Shortcuts, XML Ingest, Approval 
     const pageErrors: string[] = []
     page.on("pageerror", (err) => pageErrors.push(err.message))
 
-    // 1. Audit Liquid Glass rules on Dashboard (Dark Mode)
+    // 1. Audit Liquid Glass rules on Dashboard (Dark Mode) + Vietnam Tax Calendar & Book Health
+    await expect(page.locator("text=Lịch Hạn nộp Thuế Việt Nam").first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator("text=Sức khỏe Sổ sách & Tiến độ Đóng sổ").first()).toBeVisible({ timeout: 10_000 })
     const audit = await page.evaluate(() => {
       const bodyStyle = getComputedStyle(document.body)
       const bgImg = bodyStyle.backgroundImage
@@ -160,13 +162,20 @@ test("T-Tax macOS Desktop E2E: Liquid Glass UI, Shortcuts, XML Ingest, Approval 
     await page.screenshot({ path: join(shotDir, "05c-accounting-ledger-drawer.png") })
     await page.keyboard.press("Escape")
 
-    // Verify Financial Statements (B01/B02-DN) & 01/GTGT VAT Declaration tabs
+    // Verify Financial Statements (B01/B02/B03-DN, period comparison) & 01/GTGT VAT Declaration tabs
+    await expect(page.locator('button:has-text("Sổ Quỹ S07")').first()).toBeVisible({ timeout: 5_000 })
+    await expect(page.locator('button:has-text("Sổ NH S08")').first()).toBeVisible({ timeout: 5_000 })
     await page.click('button:has-text("BCTC (B01/B02-DN)")')
     await expect(page.locator("text=Doanh thu thuần (Mã 10)").first()).toBeVisible({ timeout: 10_000 })
     await expect(page.locator("text=Cân đối chuẩn").first()).toBeVisible({ timeout: 10_000 })
+    await page.click('button:has-text("So sánh kỳ trước")')
+    await expect(page.locator("text=% Biến động").first()).toBeVisible({ timeout: 5_000 })
+    await page.click('button:has-text("LCTT (")')
+    await expect(page.locator("text=I. LƯU CHUYỂN TIỀN TỪ HOẠT ĐỘNG KINH DOANH").first()).toBeVisible({ timeout: 5_000 })
     await page.screenshot({ path: join(shotDir, "05e-accounting-bctc.png") })
     await page.click('button:has-text("Tờ khai 01/GTGT")')
     await expect(page.locator("text=Tờ khai Thuế GTGT Mẫu 01/GTGT").first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator("text=[37] ĐC giảm:").first()).toBeVisible({ timeout: 5_000 })
     await expect(page.locator('button:has-text("XML 01/GTGT (HTKK)")').first()).toBeVisible({ timeout: 5_000 })
 
     // Verify AR/AP Aging & Fixed Assets tabs in Accounting
