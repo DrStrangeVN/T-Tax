@@ -29,7 +29,7 @@ describe("T-Tax 0.2.0: Financial Statements (B01/B02-DN), 911 Closing, HTKK 01/G
 
   afterEach(() => {
     conn.close()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   })
 
   it("computes balanced B01-DN & B02-DN before AND after 911 closing (with CIT accrual) and enforces lockDate", async () => {

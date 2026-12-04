@@ -25,7 +25,7 @@ describe("workspace backup integrity and vault containment", () => {
   afterEach(() => {
     vi.mocked(writeFileSync).mockReset()
     for (const connection of connections.splice(0)) connection.close()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   })
 
   function database(name: string) {

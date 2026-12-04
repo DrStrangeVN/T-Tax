@@ -10,8 +10,9 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    maxWorkers: 2,
+    maxWorkers: process.platform === "win32" ? 1 : 2,
     include: ["test/unit/**/*.test.ts", "packages/**/src/**/*.test.ts"],
-    testTimeout: 30000
+    testTimeout: 60000,
+    hookTimeout: 60000
   }
 })
