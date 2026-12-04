@@ -1,7 +1,22 @@
 import ExcelJS from "exceljs"
 import JSZip from "jszip"
 import { format as formatCsv } from "@fast-csv/format"
-import type { AccountLedgerRow, ParsedEInvoice, XmlSignatureVerification } from "../types.js"
+import type {
+  AccountLedgerRow,
+  FinancialStatementsReport,
+  ParsedEInvoice,
+  TrialBalanceRow,
+  XmlSignatureVerification
+} from "../types.js"
+
+function escapeHtml(value: string | null | undefined): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
 import { safeAsciiFilename } from "./filename-ascii.js"
 import { generateVietQrDataUrl } from "./vietqr.js"
 
@@ -428,17 +443,17 @@ export async function renderOutgoingInvoiceHtml(data: OutgoingInvoiceTemplateDat
 <body>
   <div class="top">
     <div>
-      <h1>${data.title}</h1>
-      <div style="color:#475569">#${data.invoiceNumber}</div>
+      <h1>${escapeHtml(data.title)}</h1>
+      <div style="color:#475569">#${escapeHtml(data.invoiceNumber)}</div>
     </div>
     <div class="top-dates">
-      <div>${lbl.issue}: <b>${data.issueDate}</b></div>
-      <div>${lbl.due}: <b>${data.dueDate}</b></div>
+      <div>${lbl.issue}: <b>${escapeHtml(data.issueDate)}</b></div>
+      <div>${lbl.due}: <b>${escapeHtml(data.dueDate)}</b></div>
     </div>
   </div>
   <div class="grid2">
-    <div class="box"><div class="box-lbl">${lbl.from}</div>${data.sellerDetails}</div>
-    <div class="box"><div class="box-lbl">${lbl.to}</div>${data.buyerDetails}</div>
+    <div class="box"><div class="box-lbl">${lbl.from}</div>${escapeHtml(data.sellerDetails)}</div>
+    <div class="box"><div class="box-lbl">${lbl.to}</div>${escapeHtml(data.buyerDetails)}</div>
   </div>
   <table>
     <thead>
@@ -451,18 +466,18 @@ export async function renderOutgoingInvoiceHtml(data: OutgoingInvoiceTemplateDat
       </tr>
     </thead>
     <tbody>
-      ${rows.map((r) => `<tr><td><b>${r.name}</b>${r.subtitle ? `<div style="font-size:11px;color:#64748B">${r.subtitle}</div>` : ""}</td><td class="r">${r.quantity}</td><td class="r">${fmt(r.unitPrice)}</td><td class="r">${r.vatRate}%</td><td class="r"><b>${fmt(r.total)} ${data.currency}</b></td></tr>`).join("")}
+      ${rows.map((r) => `<tr><td><b>${escapeHtml(r.name)}</b>${r.subtitle ? `<div style="font-size:11px;color:#64748B">${escapeHtml(r.subtitle)}</div>` : ""}</td><td class="r">${r.quantity}</td><td class="r">${fmt(r.unitPrice)}</td><td class="r">${r.vatRate}%</td><td class="r"><b>${fmt(r.total)} ${escapeHtml(data.currency)}</b></td></tr>`).join("")}
     </tbody>
   </table>
   <div class="sum-wrap">
-    ${qrImg ? `<div style="display:flex;align-items:center;gap:12px;border:1px solid #E2E8F0;border-radius:8px;padding:10px 14px"><img src="${qrImg}" width="92" height="92" /><div><div style="font-weight:600">VietQR NAPAS 247</div><div style="font-size:11px;color:#475569">STK: ${data.bankAccountNo}<br/>${data.bankAccountName ?? ""}</div></div></div>` : "<div></div>"}
+    ${qrImg ? `<div style="display:flex;align-items:center;gap:12px;border:1px solid #E2E8F0;border-radius:8px;padding:10px 14px"><img src="${qrImg}" width="92" height="92" /><div><div style="font-weight:600">VietQR NAPAS 247</div><div style="font-size:11px;color:#475569">STK: ${escapeHtml(data.bankAccountNo)}<br/>${escapeHtml(data.bankAccountName ?? "")}</div></div></div>` : "<div></div>"}
     <div class="sum-box">
-      <div class="sum-row"><span>${lbl.sub}</span><span>${fmt(subTotal)} ${data.currency}</span></div>
-      <div class="sum-row"><span>VAT</span><span>${fmt(vatTotal)} ${data.currency}</span></div>
-      <div class="sum-row sum-grand"><span>${lbl.total}</span><span>${fmt(grandTotal)} ${data.currency}</span></div>
+      <div class="sum-row"><span>${lbl.sub}</span><span>${fmt(subTotal)} ${escapeHtml(data.currency)}</span></div>
+      <div class="sum-row"><span>VAT</span><span>${fmt(vatTotal)} ${escapeHtml(data.currency)}</span></div>
+      <div class="sum-row sum-grand"><span>${lbl.total}</span><span>${fmt(grandTotal)} ${escapeHtml(data.currency)}</span></div>
     </div>
   </div>
-  ${data.notes ? `<div style="margin-top:20px;font-size:11.5px;color:#475569"><b>Notes:</b> ${data.notes}</div>` : ""}
+  ${data.notes ? `<div style="margin-top:20px;font-size:11.5px;color:#475569"><b>Notes:</b> ${escapeHtml(data.notes)}</div>` : ""}
 </body>
 </html>`
 }
@@ -610,5 +625,140 @@ export async function exportArApAgingExcelBuffer(params: {
     for (const c of [6, 7, 8, 9, 10]) row.getCell(c).numFmt = "#,##0"
   }
   ws.columns = [{ width: 16 }, { width: 16 }, { width: 32 }, { width: 8 }, { width: 13 }, { width: 15 }, { width: 15 }, { width: 15 }, { width: 15 }, { width: 17 }]
+  return Buffer.from(await wb.xlsx.writeBuffer())
+}
+
+/**
+ * Generates multi-sheet Vietnam VAS Financial Statements workbook:
+ * Sheet 1: B02-DN / B02-DNN (Income Statement)
+ * Sheet 2: B01-DN / B01a-DNN (Balance Sheet)
+ * Sheet 3: CDTK (Trial Balance)
+ */
+export async function exportFinancialStatementsExcelBuffer(params: {
+  workspaceName: string
+  workspaceTaxCode: string
+  periodLabel: string
+  report: FinancialStatementsReport
+  trialBalance: TrialBalanceRow[]
+}): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook()
+  wb.creator = "T-Tax"
+
+  // Sheet 1: B02-DN Income Statement
+  const wsPl = wb.addWorksheet("B02-DN Ket qua KD")
+  wsPl.addRow([`ĐƠN VỊ: ${params.workspaceName}`, "", `MST: ${params.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
+  wsPl.addRow([`${params.report.incomeStatement.title.toUpperCase()} — Kỳ: ${params.periodLabel}`]).font = { bold: true, size: 13, name: "Arial" }
+  wsPl.addRow(["Đơn vị tính: VND"]).font = { italic: true, size: 10, name: "Arial" }
+  wsPl.addRow([])
+  const plHeader = wsPl.addRow(["Mã số", "Chỉ tiêu", "Tài khoản tham chiếu", "Kỳ này (VND)", "Kỳ trước (VND)"])
+  styleHeaderRow(plHeader)
+  for (const r of params.report.incomeStatement.rows) {
+    const row = wsPl.addRow([
+      r.code,
+      `${r.indent ? "   " : ""}${r.name}`,
+      r.accountHint ?? "",
+      r.amountVnd,
+      r.priorAmountVnd ?? ""
+    ])
+    setTextCell(row.getCell(1), r.code)
+    setTextCell(row.getCell(3), r.accountHint ?? "")
+    row.getCell(4).numFmt = "#,##0"
+    if (typeof r.priorAmountVnd === "number") row.getCell(5).numFmt = "#,##0"
+    if (r.isTotal || r.isSubtotal) row.font = { bold: true, name: "Arial" }
+  }
+  wsPl.addRow([])
+  wsPl.addRow(["", "Người lập biểu", "", "Kế toán trưởng", "Giám đốc / Đại diện pháp luật"]).font = { bold: true, size: 10, name: "Arial" }
+  wsPl.columns = [{ width: 10 }, { width: 48 }, { width: 18 }, { width: 20 }, { width: 20 }]
+
+  // Sheet 2: B01-DN Balance Sheet
+  const wsBs = wb.addWorksheet("B01-DN Can doi KT")
+  wsBs.addRow([`ĐƠN VỊ: ${params.workspaceName}`, "", `MST: ${params.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
+  wsBs.addRow([`${params.report.balanceSheet.title.toUpperCase()} — Tính đến: ${params.periodLabel}`]).font = { bold: true, size: 13, name: "Arial" }
+  wsBs.addRow([`Trạng thái cân đối: ${params.report.balanceSheet.balanced ? "CÂN ĐỐI (Tài sản = Nguồn vốn)" : `CHÊNH LỆCH ${params.report.balanceSheet.diffVnd.toLocaleString("vi-VN")} VND`}`]).font = { italic: true, size: 10, name: "Arial" }
+  wsBs.addRow([])
+  const bsHeader = wsBs.addRow(["Mã số", "Chỉ tiêu Tài sản / Nguồn vốn", "Tài khoản", "Số cuối kỳ (VND)"])
+  styleHeaderRow(bsHeader)
+  for (const r of [...params.report.balanceSheet.assetRows, ...params.report.balanceSheet.equityLiabilityRows]) {
+    const row = wsBs.addRow([r.code, `${r.indent ? "   " : ""}${r.name}`, r.accountHint ?? "", r.amountVnd])
+    setTextCell(row.getCell(1), r.code)
+    setTextCell(row.getCell(3), r.accountHint ?? "")
+    row.getCell(4).numFmt = "#,##0"
+    if (r.isTotal || r.isSubtotal) row.font = { bold: true, name: "Arial" }
+  }
+  wsBs.addRow([])
+  wsBs.addRow(["", "Người lập biểu", "Kế toán trưởng", "Giám đốc"]).font = { bold: true, size: 10, name: "Arial" }
+  wsBs.columns = [{ width: 10 }, { width: 52 }, { width: 18 }, { width: 22 }]
+
+  // Sheet 3: Trial Balance (CDTK)
+  const wsTb = wb.addWorksheet("CDTK Can doi TK")
+  wsTb.addRow([`BẢNG CÂN ĐỐI TÀI KHOẢN — ${params.workspaceName} (MST: ${params.workspaceTaxCode})`]).font = { bold: true, size: 12, name: "Arial" }
+  wsTb.addRow([])
+  const tbHeader = wsTb.addRow(["Số hiệu TK", "Tên tài khoản", "Dư Nợ ĐK", "Dư Có ĐK", "PS Nợ", "PS Có", "Dư Nợ CK", "Dư Có CK"])
+  styleHeaderRow(tbHeader)
+  const firstRow = tbHeader.number + 1
+  for (const r of params.trialBalance) {
+    const row = wsTb.addRow([r.code, r.name, r.openingDebit, r.openingCredit, r.periodDebit, r.periodCredit, r.closingDebit, r.closingCredit])
+    setTextCell(row.getCell(1), r.code)
+    for (const c of [3, 4, 5, 6, 7, 8]) row.getCell(c).numFmt = "#,##0"
+  }
+  if (params.trialBalance.length > 0) {
+    const lastRow = firstRow + params.trialBalance.length - 1
+    const tot = wsTb.addRow([
+      "",
+      "TỔNG CỘNG",
+      { formula: `SUM(C${firstRow}:C${lastRow})` },
+      { formula: `SUM(D${firstRow}:D${lastRow})` },
+      { formula: `SUM(E${firstRow}:E${lastRow})` },
+      { formula: `SUM(F${firstRow}:F${lastRow})` },
+      { formula: `SUM(G${firstRow}:G${lastRow})` },
+      { formula: `SUM(H${firstRow}:H${lastRow})` }
+    ])
+    tot.font = { bold: true, name: "Arial" }
+    for (const c of [3, 4, 5, 6, 7, 8]) tot.getCell(c).numFmt = "#,##0"
+  }
+  wsTb.columns = [{ width: 13 }, { width: 38 }, { width: 16 }, { width: 16 }, { width: 16 }, { width: 16 }, { width: 16 }, { width: 16 }]
+
+  return Buffer.from(await wb.xlsx.writeBuffer())
+}
+
+/**
+ * Generates Vietnam General Journal Book (Sổ Nhật ký chung — Mẫu số S03a-DN) Excel workbook.
+ */
+export async function exportGeneralJournalExcelBuffer(params: {
+  workspaceName: string
+  workspaceTaxCode: string
+  periodLabel: string
+  lines: Array<{
+    voucherDate: string
+    voucherNo: string
+    description: string
+    debitAccount: string
+    creditAccount: string
+    amountVnd: number
+  }>
+}): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook()
+  wb.creator = "T-Tax"
+  const ws = wb.addWorksheet("S03a-DN Nhat ky chung")
+  ws.addRow([`ĐƠN VỊ: ${params.workspaceName}`, "", `MST: ${params.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
+  ws.addRow([`SỔ NHẬT KÝ CHUNG (MẪU SỐ S03a-DN) — Kỳ: ${params.periodLabel}`]).font = { bold: true, size: 13, name: "Arial" }
+  ws.addRow([])
+  const header = ws.addRow(["STT", "Ngày ghi sổ", "Số hiệu CT", "Diễn giải", "TK Nợ", "TK Có", "Số phát sinh (VND)"])
+  styleHeaderRow(header)
+  const firstRow = header.number + 1
+  params.lines.forEach((ln, idx) => {
+    const row = ws.addRow([idx + 1, ln.voucherDate, ln.voucherNo, ln.description, ln.debitAccount, ln.creditAccount, ln.amountVnd])
+    setTextCell(row.getCell(3), ln.voucherNo)
+    setTextCell(row.getCell(5), ln.debitAccount)
+    setTextCell(row.getCell(6), ln.creditAccount)
+    row.getCell(7).numFmt = "#,##0"
+  })
+  if (params.lines.length > 0) {
+    const lastRow = firstRow + params.lines.length - 1
+    const tot = ws.addRow(["", "", "", "TỔNG CỘNG PHÁT SINH (∑Nợ = ∑Có)", "", "", { formula: `SUM(G${firstRow}:G${lastRow})` }])
+    tot.font = { bold: true, name: "Arial" }
+    tot.getCell(7).numFmt = "#,##0"
+  }
+  ws.columns = [{ width: 7 }, { width: 13 }, { width: 16 }, { width: 46 }, { width: 12 }, { width: 12 }, { width: 20 }]
   return Buffer.from(await wb.xlsx.writeBuffer())
 }

@@ -16,7 +16,7 @@ body {
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.006em;
@@ -259,7 +259,7 @@ body.sb-off .inset-sheet-wrap {
 
 .gb.on,
 .gb.hl {
-  border-color: rgba(56, 189, 248, 0.42);
+  border-color: rgba(16, 185, 129, 0.44);
   color: var(--cyan);
   background: var(--cyan-s);
 }

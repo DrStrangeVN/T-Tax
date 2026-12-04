@@ -322,6 +322,12 @@ app.post("/api/rpc", async (c) => {
         return c.json(service.createManualJournalEntry(args[0] as string, args[1] as never))
       case "postVatClosingEntry":
         return c.json(service.postVatClosingEntry(args[0] as string, args[1] as never))
+      case "getFinancialStatements":
+        return c.json(service.getFinancialStatements(args[0] as string, args[1] as never))
+      case "postPeriodClosingEntry":
+        return c.json(service.postPeriodClosingEntry(args[0] as string, args[1] as never))
+      case "getVatDeclaration01":
+        return c.json(service.getVatDeclaration01(args[0] as string, args[1] as never))
       case "getTrialBalance":
         return c.json(service.getTrialBalance(args[0] as string, args[1] as never))
       case "listOpeningBalances":
@@ -422,6 +428,9 @@ app.post("/api/rpc", async (c) => {
       case "exportHkdBookExcel":
       case "exportArApAgingExcel":
       case "exportBatchXmlExcel":
+      case "exportHtkk01GtgtXml":
+      case "exportFinancialStatementsExcel":
+      case "exportGeneralJournalExcel":
       case "exportBackupZip":
       case "restoreBackupZip":
         return c.json({ error: "Use binary download/upload endpoints", endpoint: body.method.includes("Backup") ? "/api/backup/export or /api/backup/restore" : body.method === "exportReport" ? "/api/export" : "/api/export-custom" }, 422)
@@ -580,13 +589,14 @@ app.post("/api/export", async (c) => {
 
 app.post("/api/export-custom", async (c) => {
   const body = (await c.req.json()) as {
-    type: "ledger" | "hkd" | "batch_xml" | "aging"
+    type: "ledger" | "hkd" | "batch_xml" | "aging" | "vat01_xml" | "financial_statements" | "general_journal"
     workspaceId?: string
     accountCode?: string
     sectorCode?: never
     filters?: never
     items?: never
     asOfDate?: string
+    priorCarryForwardVnd?: number
   }
   const res =
     body.type === "ledger"
@@ -595,7 +605,16 @@ app.post("/api/export-custom", async (c) => {
         ? await service.exportHkdBookExcel(body.workspaceId!, body.sectorCode!, body.filters)
         : body.type === "aging"
           ? await service.exportArApAgingExcel(body.workspaceId!, body.asOfDate)
-          : await service.exportBatchXmlExcel(body.items!)
+          : body.type === "vat01_xml"
+            ? service.exportHtkk01GtgtXml(body.workspaceId!, {
+                ...(body.filters as Record<string, unknown> | undefined),
+                priorCarryForwardVnd: body.priorCarryForwardVnd
+              })
+            : body.type === "financial_statements"
+              ? await service.exportFinancialStatementsExcel(body.workspaceId!, body.filters)
+              : body.type === "general_journal"
+                ? await service.exportGeneralJournalExcel(body.workspaceId!, body.filters)
+                : await service.exportBatchXmlExcel(body.items!)
   return new Response(new Uint8Array(res.buffer), {
     headers: {
       "Content-Type": "application/octet-stream",

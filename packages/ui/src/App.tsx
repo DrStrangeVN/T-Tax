@@ -83,7 +83,7 @@ export function TTaxApp() {
   const [txInspectorOpen, setTxInspectorOpen] = useState(false)
   const [focusTxId, setFocusTxId] = useState<string | null>(null)
   const [accountingTabPreset, setAccountingTabPreset] = useState<
-    "journal" | "trial_balance" | "vat" | "hkd" | "bank" | "aging" | "assets" | undefined
+    "journal" | "trial_balance" | "statements" | "vat" | "hkd" | "bank" | "aging" | "assets" | undefined
   >(undefined)
   const [copilotTabPreset, setCopilotTabPreset] = useState<"chat" | "audit" | "forecast" | "mcp">("chat")
   const [accountingNewModalSignal, setAccountingNewModalSignal] = useState(0)
@@ -227,6 +227,9 @@ export function TTaxApp() {
       } else if (k === "j") {
         e.preventDefault()
         setActivePage("copilot")
+      } else if (k === ",") {
+        e.preventDefault()
+        setActivePage("settings")
       } else if (e.key === "\\") {
         e.preventDefault()
         setSidebarMode((prev) => (prev === "collapsed" ? "expanded" : "collapsed"))
@@ -243,18 +246,23 @@ export function TTaxApp() {
     return () => window.removeEventListener("keydown", onKey)
   }, [])
 
-  const handleQuickUploadFiles = async (fileList: FileList | null) => {
-    if (!fileList?.length || !activeWorkspace) return
-    const res = await smartIngestFileList(transport, activeWorkspace.id, fileList, "upload")
-    refreshCounts()
-    setActivePage("unsorted")
-    showToast(
-      `Đã nạp ${res.createdFiles.length} chứng từ.${res.skippedDuplicates.length ? ` Bỏ qua ${res.skippedDuplicates.length} tệp trùng.` : ""}`,
-      "ok"
-    )
-  }
+  const handleQuickUploadFiles = useCallback(
+    async (fileList: FileList | null) => {
+      if (!fileList?.length || !activeWorkspace) return
+      const res = await smartIngestFileList(transport, activeWorkspace.id, fileList, "upload")
+      refreshCounts()
+      setActivePage("unsorted")
+      showToast(
+        `Đã nạp ${res.createdFiles.length} chứng từ.${res.skippedDuplicates.length ? ` Bỏ qua ${res.skippedDuplicates.length} tệp trùng.` : ""}`,
+        "ok"
+      )
+    },
+    [activeWorkspace, transport, refreshCounts, showToast]
+  )
+  const quickUploadRef = useRef(handleQuickUploadFiles)
+  quickUploadRef.current = handleQuickUploadFiles
 
-  // Global drag-drop across the entire window
+  // Global drag-drop across the entire window (registered once — zero per-render listener churn)
   useEffect(() => {
     const onDragEnter = (e: DragEvent) => {
       if (e.dataTransfer?.types?.includes("Files")) {
@@ -277,7 +285,7 @@ export function TTaxApp() {
       // Pages with explicit drop handlers (Unsorted, BatchConverter) call stopPropagation
       if (e.defaultPrevented) return
       e.preventDefault()
-      handleQuickUploadFiles(e.dataTransfer.files)
+      void quickUploadRef.current(e.dataTransfer.files)
     }
     window.addEventListener("dragenter", onDragEnter)
     window.addEventListener("dragover", onDragOver)
@@ -289,7 +297,7 @@ export function TTaxApp() {
       window.removeEventListener("dragleave", onDragLeave)
       window.removeEventListener("drop", onDrop)
     }
-  })
+  }, [])
 
   if (!activeWorkspace) {
     return (
@@ -388,6 +396,10 @@ export function TTaxApp() {
               }}
               onOpenVatReport={() => {
                 setAccountingTabPreset("vat")
+                setActivePage("accounting")
+              }}
+              onOpenAccountingTab={(t) => {
+                setAccountingTabPreset(t)
                 setActivePage("accounting")
               }}
               onRefreshCounts={refreshCounts}
@@ -528,6 +540,16 @@ export function TTaxApp() {
         onSwitchWorkspace={setActiveWsId}
         onToggleTheme={() => setIsLight((v) => !v)}
         onQuickExport={async (kind) => {
+          if (kind === "vat01_xml") {
+            const res = await transport.exportHtkk01GtgtXml?.(activeWorkspace.id)
+            if (res && !res.canceled && res.savedPath) showToast(`Đã xuất XML 01/GTGT: ${res.savedPath}`, "ok")
+            return
+          }
+          if (kind === "financial_statements") {
+            const res = await transport.exportFinancialStatementsExcel?.(activeWorkspace.id)
+            if (res && !res.canceled && res.savedPath) showToast(`Đã xuất Bộ BCTC Excel: ${res.savedPath}`, "ok")
+            return
+          }
           const res = await transport.exportReport(activeWorkspace.id, kind)
           if (!res.canceled) showToast(`Đã xuất tệp: ${res.savedPath}`, "ok")
         }}

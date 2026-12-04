@@ -12,10 +12,11 @@ import {
   Inbox,
   ChevronRight
 } from "lucide-react"
-import type { WorkspaceDTO } from "@t-tax/core"
+import type { FinancialStatementsReport, WorkspaceDTO } from "@t-tax/core"
 import { useTransport, smartIngestFileList } from "../transport/client.js"
 import { formatMoney, formatShortVnd } from "../utils/format.js"
 import type { NavPage } from "../components/LiquidShell.js"
+import type { AccountingTabId } from "./AccountingPage.js"
 
 interface DashboardProps {
   workspace: WorkspaceDTO
@@ -24,6 +25,7 @@ interface DashboardProps {
   onDrillPeriod?: (dateFrom: string, dateTo: string) => void
   onDrillCategory?: (categoryCode: string) => void
   onOpenVatReport?: () => void
+  onOpenAccountingTab?: (tab: AccountingTabId) => void
   onRefreshCounts: () => void
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void
 }
@@ -96,12 +98,14 @@ export function DashboardPage({
   onDrillPeriod,
   onDrillCategory,
   onOpenVatReport,
+  onOpenAccountingTab,
   onRefreshCounts,
   onToast
 }: DashboardProps) {
   const transport = useTransport()
   const [period, setPeriod] = useState<"month" | "quarter" | "year" | "all">("year")
   const [stats, setStats] = useState<DashboardStats | null>(null)
+  const [fsSnapshot, setFsSnapshot] = useState<FinancialStatementsReport | null>(null)
   const [legalRules, setLegalRules] = useState<Array<Record<string, unknown>>>([])
   const [taxPeriod, setTaxPeriod] = useState<string>("quarterly")
   const [dragging, setDragging] = useState(false)
@@ -130,6 +134,12 @@ export function DashboardPage({
       .getDashboardStats(workspace.id, from, to)
       .then((d) => {
         if (active) setStats(d as unknown as DashboardStats)
+      })
+      .catch(() => {})
+    transport
+      .getFinancialStatements?.(workspace.id, { dateFrom: from, dateTo: to })
+      .then((fs) => {
+        if (active) setFsSnapshot(fs)
       })
       .catch(() => {})
     return () => {
@@ -290,6 +300,14 @@ export function DashboardPage({
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => (onOpenAccountingTab ? onOpenAccountingTab("statements") : onNavigate("accounting"))}
+              className="gb hl"
+            >
+              <Scale size={13.5} strokeWidth={1.8} />
+              <span>BCTC B01/B02-DN</span>
+            </button>
             <button type="button" onClick={() => onNavigate("converter")} className="gb">
               <Sparkles size={13.5} strokeWidth={1.8} />
               <span>Quét lô XML</span>
@@ -299,6 +317,59 @@ export function DashboardPage({
             </button>
           </div>
         </div>
+
+        {/* Financial Statements Live Pulse Bar */}
+        {fsSnapshot && (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <button
+              type="button"
+              onClick={() => (onOpenAccountingTab ? onOpenAccountingTab("statements") : onNavigate("accounting"))}
+              className="text-left rounded-[12px] border border-[var(--line)] bg-[var(--panel)] hover:border-[var(--line2)] px-3.5 py-2.5 transition-colors"
+            >
+              <div className="text-[10.5px] text-[var(--muted)]">Tổng Tài sản ({fsSnapshot.balanceSheet.formCode})</div>
+              <div className="text-[14.5px] font-bold tnum text-[var(--text)] mt-0.5">
+                {formatShortVnd(fsSnapshot.balanceSheet.totalAssetsVnd)}
+              </div>
+              <div className="text-[10.5px] text-[var(--dim)]">
+                {fsSnapshot.balanceSheet.balanced ? "Cân đối TS = NV" : "Kiểm tra chênh lệch"}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => (onOpenAccountingTab ? onOpenAccountingTab("statements") : onNavigate("accounting"))}
+              className="text-left rounded-[12px] border border-[var(--line)] bg-[var(--panel)] hover:border-[var(--line2)] px-3.5 py-2.5 transition-colors"
+            >
+              <div className="text-[10.5px] text-[var(--muted)]">Biên lợi nhuận (B02-DN)</div>
+              <div className="text-[14.5px] font-bold tnum text-[var(--green)] mt-0.5">
+                {fsSnapshot.incomeStatement.netMarginPct !== null ? `${fsSnapshot.incomeStatement.netMarginPct}%` : "—"}
+              </div>
+              <div className="text-[10.5px] text-[var(--dim)] tnum">
+                Gộp: {fsSnapshot.incomeStatement.grossMarginPct !== null ? `${fsSnapshot.incomeStatement.grossMarginPct}%` : "—"} · TNDN 20%: {formatShortVnd(fsSnapshot.incomeStatement.citEstimatedVnd)}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => (onOpenAccountingTab ? onOpenAccountingTab("vat") : onNavigate("accounting"))}
+              className="text-left rounded-[12px] border border-[var(--line)] bg-[var(--panel)] hover:border-[var(--line2)] px-3.5 py-2.5 transition-colors"
+            >
+              <div className="text-[10.5px] text-[var(--muted)]">Tờ khai 01/GTGT (HTKK XML)</div>
+              <div className="text-[14.5px] font-bold tnum text-[var(--cyan)] mt-0.5">Sẵn sàng kết xuất</div>
+              <div className="text-[10.5px] text-[var(--dim)]">Mở chỉ tiêu [22]–[43] & Xuất XML</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate("copilot")}
+              className="text-left rounded-[12px] border border-[var(--line)] bg-[var(--panel)] hover:border-[var(--line2)] px-3.5 py-2.5 transition-colors"
+            >
+              <div className="text-[10.5px] text-[var(--muted)]">Trợ lý AI & Kiểm toán Thuế</div>
+              <div className="text-[14.5px] font-bold text-[var(--text)] mt-0.5">Hỏi đáp & Quét rủi ro</div>
+              <div className="text-[10.5px] text-[var(--dim)]">Phím tắt ⌘J · MCP v2 (18 tools)</div>
+            </button>
+          </div>
+        )}
 
         {/* Main 2-Col Analytics + Actionable Queue */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

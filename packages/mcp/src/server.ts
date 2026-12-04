@@ -10,7 +10,7 @@ import * as z from "zod/v4"
 import { DEFAULT_VN_LEGAL_RULES } from "@t-tax/core"
 import type { TTaxService } from "@t-tax/db"
 
-export const TTAX_MCP_VERSION = "0.1.0"
+export const TTAX_MCP_VERSION = "0.2.0"
 const CHARACTER_LIMIT = 25_000
 
 const ResponseFormatSchema = z
@@ -64,6 +64,8 @@ function buildServerInstructions(service: TTaxService, defaultWorkspaceId?: stri
     `- ttax_get_financial_overview: Pre-tax revenue/expense, operating profit, VAT payable/deductible, warning counts.`,
     `- ttax_list_transactions / ttax_get_transaction / ttax_search_global: Paginated ledger query, FTS5 search, full voucher & XML details.`,
     `- ttax_get_trial_balance / ttax_get_account_ledger: VAS Trial Balance and account-level General Ledger with running balance.`,
+    `- ttax_get_financial_statements: Full VAS Financial Statements — Income Statement (B02-DN/B02-DNN) & Balance Sheet (B01-DN/B01a-DNN) with margins.`,
+    `- ttax_get_vat_declaration_01: Official Vietnam VAT Return Form 01/GTGT ([21]-[43]) ready for HTKK XML export.`,
     `- ttax_run_tax_audit: Automated Vietnam tax risk & anomaly scanner (duplicate invoices, non-cash 5M/20M violations, vendor category drift, price spikes, MST risk).`,
     `- ttax_get_cashflow_forecast: Live cash position (TK 111+112), burn rate, runway, recurring bills & 3/6/12-month tax + cashflow forecast.`,
     `- ttax_get_ar_ap_aging: Accounts Receivable (131) & Accounts Payable (331) aging buckets (0-30, 31-60, 61-90, >90 days).`,
@@ -173,6 +175,22 @@ export const TTAX_MCP_TOOL_CATALOG: TTaxMcpToolDescriptor[] = [
     sampleArgs: { account_code: "1121", response_format: "markdown" }
   },
   {
+    name: "ttax_get_financial_statements",
+    title: "Báo cáo Tài chính (B02-DN & B01-DN)",
+    description: "Lập Báo cáo Kết quả Kinh doanh (B02-DN/B02-DNN) và Bảng Cân đối Kế toán (B01-DN/B01a-DNN) chuẩn TT99/TT200/TT133.",
+    readOnly: true,
+    category: "analytics",
+    sampleArgs: { response_format: "markdown" }
+  },
+  {
+    name: "ttax_get_vat_declaration_01",
+    title: "Tờ khai Thuế GTGT Mẫu 01/GTGT",
+    description: "Tổng hợp đầy đủ các chỉ tiêu [21]–[43] tờ khai 01/GTGT (gồm thuế suất 0%/5%/8%/10%/KCT/KKKNT và chuyển kỳ trước [22]).",
+    readOnly: true,
+    category: "analytics",
+    sampleArgs: { response_format: "markdown" }
+  },
+  {
     name: "ttax_run_tax_audit",
     title: "Kiểm toán Rủi ro Thuế & Bất thường",
     description: "Quét 100% sổ sách phát hiện trùng HĐ, tiền mặt vượt ngưỡng 5tr/20tr, MST rủi ro, lệch danh mục, tăng giá đột biến.",
@@ -266,6 +284,7 @@ export const TTAX_MCP_RESOURCES_CATALOG = [
   { uri: "ttax://tax/vat-summary", title: "Tổng hợp Thuế GTGT kỳ hiện tại", mimeType: "application/json" },
   { uri: "ttax://audit/anomalies", title: "Báo cáo Kiểm toán Rủi ro Thuế", mimeType: "application/json" },
   { uri: "ttax://reports/cashflow-forecast", title: "Phân tích Dòng tiền, Burn & Runway", mimeType: "application/json" },
+  { uri: "ttax://reports/financial-statements", title: "Báo cáo Tài chính VAS (B02-DN & B01-DN)", mimeType: "application/json" },
   { uri: "ttax://legal/vn-tax-rules", title: "Bộ nhớ Pháp lý Thuế VN (TT99/NĐ70/Luật GTGT 48)", mimeType: "application/json" },
   { uri: "ttax://transactions/{transactionId}", title: "Chi tiết một giao dịch theo ID (Template)", mimeType: "application/json" }
 ]
@@ -751,6 +770,71 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     })
   )
 
+  // ---- 13b. ttax_get_financial_statements ----
+  server.registerTool(
+    "ttax_get_financial_statements",
+    {
+      title: "Get VAS Financial Statements (B02-DN & B01-DN)",
+      description:
+        "Compute official Vietnam VAS Income Statement (B02-DN/B02-DNN) and Balance Sheet (B01-DN/B01a-DNN) with gross/net margins and Assets = Liabilities + Equity verification.",
+      inputSchema: z.strictObject({
+        workspace_id: z.string().optional(),
+        date_from: z.string().optional().describe("Start date YYYY-MM-DD"),
+        date_to: z.string().optional().describe("End date YYYY-MM-DD"),
+        response_format: ResponseFormatSchema
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    wrap("ttax_get_financial_statements", ({ workspace_id, date_from, date_to, response_format }) => {
+      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const report = service.getFinancialStatements(wsId, { dateFrom: date_from, dateTo: date_to })
+      const md = [
+        `# ${report.incomeStatement.title}`,
+        ...report.incomeStatement.rows.map((r) => `- **[${r.code}] ${r.name}:** ${fmtVnd(r.amountVnd)}`),
+        `- **Biên LN gộp:** ${report.incomeStatement.grossMarginPct ?? "—"}% · **Biên LN ròng:** ${report.incomeStatement.netMarginPct ?? "—"}% · **TNDN ước tính 20%:** ${fmtVnd(report.incomeStatement.citEstimatedVnd)}`,
+        "",
+        `# ${report.balanceSheet.title} (${report.balanceSheet.balanced ? "Cân đối TS = NV" : `Lệch ${fmtVnd(report.balanceSheet.diffVnd)}`})`,
+        `- **Tổng Tài sản (270):** ${fmtVnd(report.balanceSheet.totalAssetsVnd)}`,
+        `- **Nợ phải trả (300):** ${fmtVnd(report.balanceSheet.totalLiabilitiesVnd)} · **Vốn CSH (400):** ${fmtVnd(report.balanceSheet.totalEquityVnd)}`
+      ].join("\n")
+      return formatResult(response_format, md, report as unknown as Record<string, unknown>)
+    })
+  )
+
+  // ---- 13c. ttax_get_vat_declaration_01 ----
+  server.registerTool(
+    "ttax_get_vat_declaration_01",
+    {
+      title: "Get Vietnam VAT Return Form 01/GTGT",
+      description:
+        "Compute official Vietnam VAT Return Form 01/GTGT boxes [21]–[43] (TT 80/2021 + 8% VAT reduction tracking) ready for HTKK XML export.",
+      inputSchema: z.strictObject({
+        workspace_id: z.string().optional(),
+        date_from: z.string().optional().describe("Start date YYYY-MM-DD"),
+        date_to: z.string().optional().describe("End date YYYY-MM-DD"),
+        prior_carry_forward_vnd: z.number().min(0).optional().describe("Box [22] prior period deductible VAT"),
+        response_format: ResponseFormatSchema
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    wrap("ttax_get_vat_declaration_01", ({ workspace_id, date_from, date_to, prior_carry_forward_vnd, response_format }) => {
+      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const vat = service.getVatDeclaration01(wsId, {
+        dateFrom: date_from,
+        dateTo: date_to,
+        priorCarryForwardVnd: prior_carry_forward_vnd
+      })
+      const md = [
+        `# Tờ khai Thuế GTGT Mẫu 01/GTGT (${vat.periodLabel})`,
+        `- **[22] GTGT khấu trừ kỳ trước:** ${fmtVnd(vat.ct22PriorDeductibleVnd)}`,
+        `- **[23]/[24] Mua vào:** ${fmtVnd(vat.ct23InputPreTaxVnd)} · VAT: **${fmtVnd(vat.ct24InputVatVnd)}** (${vat.inputInvoiceCount} HĐ)`,
+        `- **[34]/[35] Bán ra:** ${fmtVnd(vat.ct34TotalSalesPreTaxVnd)} · VAT: **${fmtVnd(vat.ct35TotalSalesVatVnd)}** (${vat.outputInvoiceCount} HĐ)`,
+        `- **[40] GTGT còn phải nộp:** **${fmtVnd(vat.ct40PayableVnd)}** · **[43] Khấu trừ chuyển kỳ sau:** **${fmtVnd(vat.ct43NextPeriodCarryForwardVnd)}**`
+      ].join("\n")
+      return formatResult(response_format, md, vat as unknown as Record<string, unknown>)
+    })
+  )
+
   // ---- Write Tools (guarded by opts.readOnly) ----
   if (!opts.readOnly) {
     // 14. ttax_create_transaction
@@ -930,6 +1014,17 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
       const cf = service.getCashflowAnalytics(wsId, 6)
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(cf, null, 2) }] }
+    }
+  )
+
+  server.registerResource(
+    "financial-statements",
+    "ttax://reports/financial-statements",
+    { title: "VAS Financial Statements", description: "Live Income Statement (B02-DN) and Balance Sheet (B01-DN)", mimeType: "application/json" },
+    async (uri) => {
+      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const fs = service.getFinancialStatements(wsId)
+      return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(fs, null, 2) }] }
     }
   )
 

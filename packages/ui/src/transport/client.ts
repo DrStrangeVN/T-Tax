@@ -11,6 +11,7 @@ import type {
   CopilotAttachmentInput,
   DocumentAnalysisOutcome,
   ExternalMcpServerConfig,
+  FinancialStatementsReport,
   FixedAssetDTO,
   GdtCaptchaChallenge,
   GdtInvoiceSummary,
@@ -23,10 +24,12 @@ import type {
   OpeningBalanceRow,
   OutgoingInvoiceTemplateData,
   ParsedEInvoice,
+  PeriodClosingResult,
   SmartRuleDTO,
   TaxAuditReport,
   TransactionDirection,
   TrialBalanceRow,
+  VatDeclaration01Report,
   WorkspaceBadgeCounts,
   WorkspaceDTO,
   XmlSignatureVerification
@@ -191,6 +194,30 @@ export interface TTaxTransport {
     workspaceId: string,
     input: { dateFrom?: string; dateTo?: string; voucherDate: string }
   ) => Promise<{ posted: boolean; amountVnd: number; voucherNo?: string; message?: string }>
+  getFinancialStatements?: (
+    workspaceId: string,
+    opts?: { dateFrom?: string; dateTo?: string; compareDateFrom?: string; compareDateTo?: string }
+  ) => Promise<FinancialStatementsReport>
+  postPeriodClosingEntry?: (
+    workspaceId: string,
+    input: { dateFrom?: string; dateTo?: string; voucherDate: string; accrueCit?: boolean; citRatePct?: number }
+  ) => Promise<PeriodClosingResult>
+  getVatDeclaration01?: (
+    workspaceId: string,
+    opts?: { dateFrom?: string; dateTo?: string; priorCarryForwardVnd?: number }
+  ) => Promise<VatDeclaration01Report>
+  exportHtkk01GtgtXml?: (
+    workspaceId: string,
+    opts?: { dateFrom?: string; dateTo?: string; priorCarryForwardVnd?: number }
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
+  exportFinancialStatementsExcel?: (
+    workspaceId: string,
+    opts?: { dateFrom?: string; dateTo?: string }
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
+  exportGeneralJournalExcel?: (
+    workspaceId: string,
+    opts?: { dateFrom?: string; dateTo?: string }
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
   getTrialBalance: (workspaceId: string, opts?: { dateFrom?: string; dateTo?: string }) => Promise<TrialBalanceRow[]>
   listOpeningBalances?: (workspaceId: string) => Promise<OpeningBalanceRow[]>
   saveOpeningBalances?: (workspaceId: string, rows: OpeningBalanceRow[]) => Promise<OpeningBalanceRow[]>
@@ -507,6 +534,24 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     updateJournalLine: (id, patch) => post("/rpc", { method: "updateJournalLine", args: [id, patch] }),
     createManualJournalEntry: (wsId, inp) => post("/rpc", { method: "createManualJournalEntry", args: [wsId, inp] }),
     postVatClosingEntry: (wsId, inp) => post("/rpc", { method: "postVatClosingEntry", args: [wsId, inp] }),
+    getFinancialStatements: (wsId, opts) => post("/rpc", { method: "getFinancialStatements", args: [wsId, opts] }),
+    postPeriodClosingEntry: (wsId, inp) => post("/rpc", { method: "postPeriodClosingEntry", args: [wsId, inp] }),
+    getVatDeclaration01: (wsId, opts) => post("/rpc", { method: "getVatDeclaration01", args: [wsId, opts] }),
+    exportHtkk01GtgtXml: (wsId, opts) =>
+      downloadFile(
+        "/export-custom",
+        {
+          type: "vat01_xml",
+          workspaceId: wsId,
+          filters: { dateFrom: opts?.dateFrom, dateTo: opts?.dateTo },
+          priorCarryForwardVnd: opts?.priorCarryForwardVnd
+        },
+        "01_GTGT_HTKK.xml"
+      ),
+    exportFinancialStatementsExcel: (wsId, opts) =>
+      downloadFile("/export-custom", { type: "financial_statements", workspaceId: wsId, filters: opts }, "bctc_b01_b02.xlsx"),
+    exportGeneralJournalExcel: (wsId, opts) =>
+      downloadFile("/export-custom", { type: "general_journal", workspaceId: wsId, filters: opts }, "so_nhat_ky_chung_S03a.xlsx"),
     getTrialBalance: (wsId, opts) => post("/rpc", { method: "getTrialBalance", args: [wsId, opts] }),
     listOpeningBalances: (wsId) => post("/rpc", { method: "listOpeningBalances", args: [wsId] }),
     saveOpeningBalances: (wsId, rows) => post("/rpc", { method: "saveOpeningBalances", args: [wsId, rows] }),

@@ -253,10 +253,15 @@ export async function restoreWorkspaceBackupZip(db: TTaxDb, vault: VaultStorage,
       }
       repairWorkspaceAccountCatalog(tx, workspace.id)
       // Explicit workspace refresh also repairs old installations with missing/stale triggers.
-      tx.run(sql`DELETE FROM transactions_fts WHERE workspace_id = ${workspace.id}`)
-      tx.run(sql`INSERT INTO transactions_fts(tx_id, workspace_id, name, merchant, merchant_tax_code, invoice_number, description, note, extracted_text)
-        SELECT id, workspace_id, coalesce(name,''), coalesce(merchant,''), coalesce(merchant_tax_code,''), coalesce(invoice_number,''), coalesce(description,''), coalesce(note,''), coalesce(extracted_text,'')
-        FROM transactions WHERE workspace_id = ${workspace.id}`)
+      tx.run(sql.join([sql.raw("DELETE FROM transactions_fts WHERE workspace_id = "), sql.param(workspace.id)]))
+      tx.run(
+        sql.join([
+          sql.raw(
+            "INSERT INTO transactions_fts(tx_id, workspace_id, name, merchant, merchant_tax_code, invoice_number, description, note, extracted_text) SELECT id, workspace_id, coalesce(name,''), coalesce(merchant,''), coalesce(merchant_tax_code,''), coalesce(invoice_number,''), coalesce(description,''), coalesce(note,''), coalesce(extracted_text,'') FROM transactions WHERE workspace_id = "
+          ),
+          sql.param(workspace.id)
+        ])
+      )
     })
   } catch (error) {
     if (staged) rmSync(vault.resolvePath(restoreDir), { recursive: true, force: true })

@@ -79,7 +79,7 @@ const PAGE_TITLES: Record<NavPage, { title: string; subtitle: string }> = {
   unsorted: { title: "Hộp thư Chứng từ", subtitle: "Kéo thả XML, PDF, ZIP hoặc ảnh hóa đơn — duyệt ⌘↵" },
   transactions: { title: "Sổ Giao dịch & Hóa đơn", subtitle: "Bảng kê ảo hóa, lọc kỳ & hạch toán hàng loạt" },
   converter: { title: "Chuyển đổi & Kiểm toán XML", subtitle: "Parse QĐ 1450/1510, XMLDSig, iTaxViewer PDF & HTKK/MISA" },
-  accounting: { title: "Kế toán & Đối chiếu Sao kê", subtitle: "Bút toán Nợ/Có, bảng kê GTGT, AR/AP, TSCĐ & khớp ngân hàng" },
+  accounting: { title: "Kế toán & Báo cáo Tài chính", subtitle: "Bút toán Nợ/Có, BCTC B01/B02-DN, Tờ khai 01/GTGT, AR/AP, TSCĐ & sao kê" },
   copilot: { title: "Trợ lý AI & MCP Hub", subtitle: "Hỏi đáp sổ sách SQLite, Kiểm toán rủi ro thuế, Dự báo dòng tiền & MCP v2" },
   counterparties: { title: "Đối tác & Rủi ro MST", subtitle: "Trạng thái hoạt động mã số thuế người bán / mua" },
   apps: { title: "Ứng dụng Mở rộng", subtitle: "Email IMAP, Hóa đơn VietQR, Cổng HĐĐT & Nhập Excel" },
@@ -145,20 +145,27 @@ export function LiquidShell({
 
       <div className="ttax-shell">
         <aside className="side">
-          {/* Brand Row */}
+          {/* Brand Row — Option 01 Cupertino Liquid Monolith (Finance Emerald Pillar) */}
           <div className={`flex items-center gap-2 pb-2.5 ${isRail ? "flex-col px-0" : "px-1.5"}`}>
-            <div className="w-7 h-7 rounded-[8.5px] grid place-items-center bg-[#161A24] border border-white/20 text-white shrink-0">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+            <div className="w-7 h-7 rounded-[8.5px] grid place-items-center bg-[#151923] border border-white/20 text-[#F4F6FA] shadow-[inset_0_1px_0_rgba(255,255,255,0.22)] shrink-0 relative">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M4 6h16" />
                 <path d="M12 6v13" />
                 <path d="M5 13h4" />
                 <path d="M15 13h4" />
               </svg>
+              <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#10B981] ring-2 ring-[#151923]" />
             </div>
             {!isRail && (
               <>
-                <span className="font-bold text-[14px] tracking-tight text-[var(--text)]">T-Tax</span>
-                <span className="tag">0.1</span>
+                <span className="flex items-center gap-1.5 text-[14px] tracking-tight text-[var(--text)]">
+                  <span className="w-[7px] h-[7px] rounded-full bg-[#10B981] shrink-0" />
+                  <span>
+                    <strong className="font-bold">T-</strong>
+                    <span className="font-medium">Tax</span>
+                  </span>
+                </span>
+                <span className="tag tnum">0.2</span>
               </>
             )}
             <button

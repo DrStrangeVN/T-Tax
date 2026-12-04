@@ -34,13 +34,13 @@ interface CommandPaletteProps {
   onOpenCounterparty?: (taxCode: string) => void
   onCreateTransaction?: () => void
   onCreateJournalVoucher?: () => void
-  onOpenAccountingTab?: (tab: "journal" | "trial_balance" | "vat" | "hkd" | "bank" | "aging" | "assets") => void
+  onOpenAccountingTab?: (tab: "journal" | "trial_balance" | "statements" | "vat" | "hkd" | "bank" | "aging" | "assets") => void
   onOpenCopilotTab?: (tab: "chat" | "audit" | "forecast" | "mcp") => void
   workspaceId: string
   workspaces: WorkspaceDTO[]
   onSwitchWorkspace: (id: string) => void
   onToggleTheme: () => void
-  onQuickExport: (kind: "htkk_in" | "misa_in") => void
+  onQuickExport: (kind: "htkk_in" | "misa_in" | "vat01_xml" | "financial_statements") => void
   isLight: boolean
 }
 
@@ -165,6 +165,14 @@ export function CommandPalette({
           action: () => onOpenAccountingTab("trial_balance")
         },
         {
+          id: "tab-statements",
+          label: "Mở Báo cáo Tài chính (B01-DN & B02-DN + Kết chuyển 911)",
+          keywords: "bao cao tai chinh bctc b01 b02 ket qua kinh doanh can doi ke toan ket chuyen 911",
+          icon: Scale,
+          iconClass: "text-[var(--green)]",
+          action: () => onOpenAccountingTab("statements")
+        },
+        {
           id: "tab-vat",
           label: "Mở Tờ khai Thuế GTGT & Kết chuyển thuế",
           keywords: "to khai thue gtgt vat ket chuyen",
@@ -242,6 +250,22 @@ export function CommandPalette({
         icon: Download,
         iconClass: "text-[var(--green)]",
         action: () => onQuickExport("htkk_in")
+      },
+      {
+        id: "export-vat01-xml",
+        label: "Xuất Tờ khai Thuế GTGT Mẫu 01/GTGT (XML HTKK)",
+        keywords: "xuat xml to khai 01 gtgt htkk thue",
+        icon: Download,
+        iconClass: "text-[var(--amber)]",
+        action: () => onQuickExport("vat01_xml")
+      },
+      {
+        id: "export-bctc",
+        label: "Xuất Bộ Báo cáo Tài chính Excel (B01 + B02 + CĐTK)",
+        keywords: "xuat bao cao tai chinh bctc excel b01 b02 cdtk",
+        icon: Download,
+        iconClass: "text-[var(--cyan)]",
+        action: () => onQuickExport("financial_statements")
       },
       {
         id: "export-misa",

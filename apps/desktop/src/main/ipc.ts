@@ -413,6 +413,43 @@ export function registerIpcHandlers(params: {
         return service.createManualJournalEntry(args[0] as string, args[1] as never)
       case "postVatClosingEntry":
         return service.postVatClosingEntry(args[0] as string, args[1] as never)
+      case "getFinancialStatements":
+        return service.getFinancialStatements(args[0] as string, args[1] as never)
+      case "postPeriodClosingEntry": {
+        const res = service.postPeriodClosingEntry(args[0] as string, args[1] as never)
+        params.onCountsChanged()
+        return res
+      }
+      case "getVatDeclaration01":
+        return service.getVatDeclaration01(args[0] as string, args[1] as never)
+      case "exportHtkk01GtgtXml": {
+        const res = service.exportHtkk01GtgtXml(args[0] as string, args[1] as never)
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename)),
+          filters: [{ name: "HTKK XML", extensions: ["xml"] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
+      case "exportFinancialStatementsExcel": {
+        const res = await service.exportFinancialStatementsExcel(args[0] as string, args[1] as never)
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename))
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
+      case "exportGeneralJournalExcel": {
+        const res = await service.exportGeneralJournalExcel(args[0] as string, args[1] as never)
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename))
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
       case "getTrialBalance":
         return service.getTrialBalance(args[0] as string, args[1] as never)
       case "listOpeningBalances":

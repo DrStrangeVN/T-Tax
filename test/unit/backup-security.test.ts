@@ -99,7 +99,16 @@ describe("workspace backup integrity and vault containment", () => {
     target.sqlite.exec("DROP TRIGGER tx_fts_ai")
     const globalsBefore = target.db.select().from(schema.legalRulesCache).all()
     await expect(restoreWorkspaceBackupZip(target.db, targetVault, buffer)).resolves.toEqual({ workspaceId: "alpha", restoredTransactions: 1, restoredFiles: 1 })
-    for (const table of NEW_TABLES) expect(target.sqlite.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 1 })
+    const restoredTables = [
+      schema.accountOpeningBalances,
+      schema.bankStatementMatches,
+      schema.smartRules,
+      schema.fixedAssets,
+      schema.aiChatSessions,
+      schema.aiChatMessages,
+      schema.progressJobs
+    ]
+    for (const table of restoredTables) expect(target.db.select().from(table).all()).toHaveLength(1)
     expect(target.db.select().from(schema.legalRulesCache).all()).toEqual(globalsBefore)
     const restoredFile = target.db.select().from(schema.files).get()!
     expect(restoredFile.relativePath).not.toBe(file.relativePath)

@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS files_ws_sha_idx ON files(workspace_id, sha256);
 CREATE INDEX IF NOT EXISTS files_ws_reviewed_idx ON files(workspace_id, is_reviewed);
+CREATE INDEX IF NOT EXISTS files_ws_rev_pair_idx ON files(workspace_id, is_reviewed, paired_file_id);
 
 CREATE TABLE IF NOT EXISTS transactions (
   id TEXT PRIMARY KEY,
@@ -222,6 +223,7 @@ CREATE TABLE IF NOT EXISTS einvoice_records (
   created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS einv_ws_unique_key_uq ON einvoice_records(workspace_id, unique_key);
+CREATE INDEX IF NOT EXISTS einv_ws_tx_idx ON einvoice_records(workspace_id, transaction_id);
 
 CREATE TABLE IF NOT EXISTS einvoice_line_items (
   id TEXT PRIMARY KEY,
@@ -284,6 +286,7 @@ CREATE TABLE IF NOT EXISTS journal_entries (
 );
 CREATE INDEX IF NOT EXISTS je_ws_date_idx ON journal_entries(workspace_id, voucher_date);
 CREATE INDEX IF NOT EXISTS je_tx_idx ON journal_entries(transaction_id);
+CREATE INDEX IF NOT EXISTS je_ws_posted_date_idx ON journal_entries(workspace_id, posted_by, voucher_date);
 
 CREATE TABLE IF NOT EXISTS journal_lines (
   id TEXT PRIMARY KEY,

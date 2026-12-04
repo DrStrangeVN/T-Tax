@@ -54,10 +54,24 @@ test("Web: protected API, token session, exports, responsive accounting pages an
     const ws = workspaces[0].id as string
     const result = await page.evaluate(async (wsId) => {
       const response = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "ledger", workspaceId: wsId, accountCode: "1111" }) })
-      return { status: response.status, size: (await response.arrayBuffer()).byteLength }
+      const bctcRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "financial_statements", workspaceId: wsId }) })
+      const xmlRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "vat01_xml", workspaceId: wsId }) })
+      const xmlText = await xmlRes.text()
+      return {
+        status: response.status,
+        size: (await response.arrayBuffer()).byteLength,
+        bctcStatus: bctcRes.status,
+        bctcSize: (await bctcRes.arrayBuffer()).byteLength,
+        xmlStatus: xmlRes.status,
+        xmlHasHeader: xmlText.includes("<HSoThueDTu")
+      }
     }, ws)
     expect(result.status).toBe(200)
     expect(result.size).toBeGreaterThan(1000)
+    expect(result.bctcStatus).toBe(200)
+    expect(result.bctcSize).toBeGreaterThan(1000)
+    expect(result.xmlStatus).toBe(200)
+    expect(result.xmlHasHeader).toBe(true)
     await page.locator('[data-nav="converter"]').click()
     await page.locator("summary").filter({ hasText: "PDF / Ảnh" }).click()
     const input = page.getByLabel("Chọn tài liệu trích xuất")

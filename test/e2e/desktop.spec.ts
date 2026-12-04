@@ -160,6 +160,15 @@ test("T-Tax macOS Desktop E2E: Liquid Glass UI, Shortcuts, XML Ingest, Approval 
     await page.screenshot({ path: join(shotDir, "05c-accounting-ledger-drawer.png") })
     await page.keyboard.press("Escape")
 
+    // Verify Financial Statements (B01/B02-DN) & 01/GTGT VAT Declaration tabs
+    await page.click('button:has-text("BCTC (B01/B02-DN)")')
+    await expect(page.locator("text=Doanh thu thuần (Mã 10)").first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator("text=Cân đối chuẩn").first()).toBeVisible({ timeout: 10_000 })
+    await page.screenshot({ path: join(shotDir, "05e-accounting-bctc.png") })
+    await page.click('button:has-text("Tờ khai 01/GTGT")')
+    await expect(page.locator("text=Tờ khai Thuế GTGT Mẫu 01/GTGT").first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('button:has-text("XML 01/GTGT (HTKK)")').first()).toBeVisible({ timeout: 5_000 })
+
     // Verify AR/AP Aging & Fixed Assets tabs in Accounting
     await page.click('button:has-text("Công nợ AR/AP")')
     await expect(page.locator("text=Tổng Phải thu (AR 131)").first()).toBeVisible({ timeout: 10_000 })

@@ -21,6 +21,7 @@ import type {
   OpeningBalanceRow,
   TrialBalanceRow,
   UiPreferences,
+  VatDeclaration01Report,
   WorkspaceDTO
 } from "@t-tax/core"
 import { HKD_TAX_SECTORS } from "@t-tax/core/browser"
@@ -28,10 +29,13 @@ import { useTransport, fileToPayload } from "../transport/client.js"
 import { MoneyInput } from "../components/MoneyInput.js"
 import { formatDateVi, formatMoney } from "../utils/format.js"
 import { ArApAgingTab, FixedAssetsTab } from "./AccountingAdvancedTabs.js"
+import { FinancialStatementsTab } from "./FinancialStatementsTab.js"
+
+export type AccountingTabId = "journal" | "trial_balance" | "statements" | "vat" | "hkd" | "bank" | "aging" | "assets"
 
 interface AccountingProps {
   workspace: WorkspaceDTO
-  initialTab?: "journal" | "trial_balance" | "vat" | "hkd" | "bank" | "aging" | "assets"
+  initialTab?: AccountingTabId
   openNewVoucherSignal?: number
   onRefreshCounts?: () => void
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void
@@ -260,19 +264,23 @@ function AccountCombobox({
 
 export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, onRefreshCounts, onToast }: AccountingProps) {
   const transport = useTransport()
-  const [tab, setTab] = useState<"journal" | "trial_balance" | "vat" | "hkd" | "bank" | "aging" | "assets">(initialTab ?? "journal")
+  const [tab, setTab] = useState<AccountingTabId>(initialTab ?? "journal")
   const [period, setPeriod] = useState<"all" | "month" | "quarter" | "year">("all")
   const [hkdSector, setHkdSector] = useState<HkdTaxSectorCode>(() => loadHkdSector())
 
   const [entries, setEntries] = useState<JournalEntryItem[]>([])
   const [journalSearch, setJournalSearch] = useState("")
   const [trialRows, setTrialRows] = useState<TrialBalanceRow[]>([])
+  const [vatReport, setVatReport] = useState<VatDeclaration01Report | null>(null)
+  const [priorVatCarryInput, setPriorVatCarryInput] = useState<number>(0)
   const [accounts, setAccounts] = useState<AccountOption[]>([])
   const [txRows, setTxRows] = useState<Array<Record<string, unknown>>>([])
   const [bankRows, setBankRows] = useState<BankStmtRow[]>([])
   const [bankCode, setBankCode] = useState("VCB")
   const [bankFilter, setBankFilter] = useState<"all" | "matched" | "suggested" | "unmatched">("all")
   const [selectedStmtId, setSelectedStmtId] = useState<string | null>(null)
+  const selectedStmtIdRef = useRef<string | null>(null)
+  selectedStmtIdRef.current = selectedStmtId
   const [txMatchSearch, setTxMatchSearch] = useState("")
   const [customBankAccount, setCustomBankAccount] = useState("334")
 
@@ -330,30 +338,89 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
     return { dateFrom: r.dateFrom, dateTo: r.dateTo }
   }, [period])
 
-  const loadAll = useCallback(async () => {
-    const [je, tb, tx, bk, accs] = await Promise.all([
-      transport.listJournalEntries(workspace.id, range),
-      transport.getTrialBalance(workspace.id, range),
-      transport.listTransactions(workspace.id, { ...range, limit: 2000 }),
-      transport.listBankStatements(workspace.id),
-      transport.listAccounts(workspace.id, workspace.accountingRegime)
-    ])
-    setEntries(je as unknown as JournalEntryItem[])
-    setTrialRows(tb)
-    setTxRows(tx.rows)
-    const typedBank = bk as unknown as BankStmtRow[]
-    setBankRows(typedBank)
-    setAccounts(accs.map((a) => ({ code: String(a.code ?? ""), name: String(a.name ?? "") })))
-    if (typedBank.length > 0 && (!selectedStmtId || !typedBank.some((b) => b.id === selectedStmtId))) {
-      setSelectedStmtId(typedBank[0]!.id)
-    } else if (typedBank.length === 0) {
-      setSelectedStmtId(null)
-    }
-  }, [workspace.id, workspace.accountingRegime, range, transport, selectedStmtId])
+  const loadAll = useCallback(
+    async (forceAll = false) => {
+      const wantJournal = forceAll || tab === "journal"
+      const wantTb = forceAll || tab === "trial_balance"
+      const wantTx = forceAll || tab === "vat" || tab === "hkd" || tab === "bank"
+      const wantBank = forceAll || tab === "bank"
+      const wantVat01 = forceAll || tab === "vat"
+      const wantAccounts = forceAll || tab === "journal" || accounts.length === 0
+
+      const [je, tb, tx, bk, accs, vat01] = await Promise.all([
+        wantJournal ? transport.listJournalEntries(workspace.id, range) : Promise.resolve(null),
+        wantTb ? transport.getTrialBalance(workspace.id, range) : Promise.resolve(null),
+        wantTx ? transport.listTransactions(workspace.id, { ...range, lightweight: true, limit: 2000 }) : Promise.resolve(null),
+        wantBank ? transport.listBankStatements(workspace.id) : Promise.resolve(null),
+        wantAccounts ? transport.listAccounts(workspace.id, workspace.accountingRegime) : Promise.resolve(null),
+        wantVat01 && transport.getVatDeclaration01 ? transport.getVatDeclaration01(workspace.id, range) : Promise.resolve(null)
+      ])
+      if (je) setEntries(je as unknown as JournalEntryItem[])
+      if (tb) setTrialRows(tb)
+      if (tx) setTxRows(tx.rows)
+      if (vat01) {
+        setVatReport(vat01)
+        setPriorVatCarryInput(vat01.ct22PriorDeductibleVnd)
+      }
+      if (accs) setAccounts(accs.map((a) => ({ code: String(a.code ?? ""), name: String(a.name ?? "") })))
+      if (bk) {
+        const typedBank = bk as unknown as BankStmtRow[]
+        setBankRows(typedBank)
+        const currStmtId = selectedStmtIdRef.current
+        if (typedBank.length > 0 && (!currStmtId || !typedBank.some((b) => b.id === currStmtId))) {
+          setSelectedStmtId(typedBank[0]!.id)
+        } else if (typedBank.length === 0) {
+          setSelectedStmtId(null)
+        }
+      }
+    },
+    [workspace.id, workspace.accountingRegime, range, transport, tab, accounts.length]
+  )
 
   useEffect(() => {
     loadAll().catch(() => {})
   }, [loadAll])
+
+  const handleSavePriorVatCarry = async () => {
+    if (!transport.getVatDeclaration01) return
+    try {
+      const updated = await transport.getVatDeclaration01(workspace.id, {
+        ...range,
+        priorCarryForwardVnd: Math.max(0, Math.round(priorVatCarryInput || 0))
+      })
+      setVatReport(updated)
+      onToast("Đã cập nhật chỉ tiêu [22] Thuế GTGT khấu trừ kỳ trước.", "ok")
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không thể cập nhật chỉ tiêu [22]", "err")
+    }
+  }
+
+  const handleExportVat01Xml = async () => {
+    if (!transport.exportHtkk01GtgtXml) return
+    try {
+      const res = await transport.exportHtkk01GtgtXml(workspace.id, {
+        ...range,
+        priorCarryForwardVnd: Math.max(0, Math.round(priorVatCarryInput || 0))
+      })
+      if (!res.canceled && res.savedPath) {
+        onToast(`Đã xuất Tờ khai 01/GTGT XML (HTKK): ${res.savedPath}`, "ok")
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi xuất XML 01/GTGT", "err")
+    }
+  }
+
+  const handleExportGeneralJournal = async () => {
+    if (!transport.exportGeneralJournalExcel) return
+    try {
+      const res = await transport.exportGeneralJournalExcel(workspace.id, range)
+      if (!res.canceled && res.savedPath) {
+        onToast(`Đã xuất Sổ Nhật ký chung S03a-DN: ${res.savedPath}`, "ok")
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi xuất Sổ Nhật ký chung", "err")
+    }
+  }
 
   const handleUpdateLine = async (lineId: string, field: "debitAccount" | "creditAccount", value: string) => {
     try {
@@ -649,7 +716,8 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
             {[
               { id: "journal", label: "Bút toán Nợ / Có" },
               { id: "trial_balance", label: "Cân đối Tài khoản" },
-              { id: "vat", label: "Bảng kê GTGT" },
+              { id: "statements", label: "BCTC (B01/B02-DN)" },
+              { id: "vat", label: "Tờ khai 01/GTGT" },
               { id: "hkd", label: "Sổ HKD 2026" },
               { id: "bank", label: "Đối chiếu Sao kê" },
               { id: "aging", label: "Công nợ AR/AP" },
@@ -690,6 +758,10 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
             {tab === "journal" && (
               <>
                 <span className="tag tag-ok tnum">∑Nợ = ∑Có: {formatMoney(journalSum.debit, "VND")}</span>
+                <button type="button" onClick={() => void handleExportGeneralJournal()} className="gb" title="Xuất Sổ Nhật ký chung Mẫu S03a-DN">
+                  <Download size={13} />
+                  <span>Sổ NKC</span>
+                </button>
                 <button type="button" onClick={() => setShowManualJeModal(true)} className="pb">
                   <Plus size={13} />
                   <span>Phiếu kế toán</span>
@@ -703,10 +775,16 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
               </button>
             )}
             {tab === "vat" && (
-              <button type="button" onClick={handleVatClosing} className="pb">
-                <ArrowRightLeft size={13} />
-                <span>Kết chuyển GTGT cuối kỳ</span>
-              </button>
+              <>
+                <button type="button" onClick={() => void handleExportVat01Xml()} className="gb hl" title="Xuất tệp XML Tờ khai 01/GTGT nạp thẳng phần mềm HTKK">
+                  <Download size={13} />
+                  <span>XML 01/GTGT (HTKK)</span>
+                </button>
+                <button type="button" onClick={handleVatClosing} className="pb">
+                  <ArrowRightLeft size={13} />
+                  <span>Kết chuyển GTGT cuối kỳ</span>
+                </button>
+              </>
             )}
             {tab === "hkd" && transport.exportHkdBookExcel && (
               <button
@@ -887,8 +965,79 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
           </div>
         )}
 
+        {tab === "statements" && (
+          <FinancialStatementsTab
+            workspace={workspace}
+            range={range}
+            onChanged={() => {
+              onRefreshCounts?.()
+              void loadAll(true)
+            }}
+            onToast={onToast}
+          />
+        )}
+
         {tab === "vat" && (
           <div className="flex-1 overflow-y-auto space-y-4">
+            {/* Official Vietnam VAT Return Form 01/GTGT Live Summary */}
+            {vatReport && (
+              <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[13px] font-semibold text-[var(--text)]">
+                      Tờ khai Thuế GTGT Mẫu 01/GTGT (TT 80/2021) — Kỳ {vatReport.periodLabel}
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)] tnum">
+                      {vatReport.inputInvoiceCount} HĐ mua vào · {vatReport.outputInvoiceCount} HĐ bán ra
+                      {vatReport.sales8ReducedPreTaxVnd > 0
+                        ? ` · Gồm nhóm giảm thuế 8%: ${formatMoney(vatReport.sales8ReducedPreTaxVnd)} (VAT ${formatMoney(vatReport.sales8ReducedVatVnd)})`
+                        : ""}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <label className="text-[11px] text-[var(--muted)] whitespace-nowrap">[22] Khấu trừ kỳ trước:</label>
+                    <MoneyInput
+                      value={priorVatCarryInput}
+                      onChange={setPriorVatCarryInput}
+                      className="h-8 w-[140px] px-2.5 rounded-[8px] bg-[var(--raised)] border border-[var(--line)] text-[12px] tnum"
+                    />
+                    <button type="button" onClick={() => void handleSavePriorVatCarry()} className="gb h-8">
+                      Lưu [22]
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
+                    <div className="text-[10.5px] text-[var(--muted)]">[23]/[24] Mua vào & VAT vào</div>
+                    <div className="text-[14px] font-bold tnum text-[var(--cyan)] mt-0.5">{formatMoney(vatReport.ct24InputVatVnd)}</div>
+                    <div className="text-[10.5px] text-[var(--dim)] tnum">DS: {formatMoney(vatReport.ct23InputPreTaxVnd)}</div>
+                  </div>
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
+                    <div className="text-[10.5px] text-[var(--muted)]">[34]/[35] Bán ra & VAT ra</div>
+                    <div className="text-[14px] font-bold tnum text-[var(--amber)] mt-0.5">{formatMoney(vatReport.ct35TotalSalesVatVnd)}</div>
+                    <div className="text-[10.5px] text-[var(--dim)] tnum">DS: {formatMoney(vatReport.ct34TotalSalesPreTaxVnd)}</div>
+                  </div>
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
+                    <div className="text-[10.5px] text-[var(--muted)]">[40] Thuế GTGT còn phải nộp</div>
+                    <div className="text-[14px] font-bold tnum text-[var(--rose)] mt-0.5">{formatMoney(vatReport.ct40PayableVnd)}</div>
+                    <div className="text-[10.5px] text-[var(--dim)] tnum">[36] Phát sinh: {formatMoney(vatReport.ct36PeriodNetVatVnd)}</div>
+                  </div>
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
+                    <div className="text-[10.5px] text-[var(--muted)]">[43] Khấu trừ chuyển kỳ sau</div>
+                    <div className="text-[14px] font-bold tnum text-[var(--green)] mt-0.5">
+                      {formatMoney(vatReport.ct43NextPeriodCarryForwardVnd)}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--dim)] tnum">
+                      {vatReport.nonCashWarningVnd > 0
+                        ? `Cảnh báo TM vượt ngưỡng: ${formatMoney(vatReport.nonCashWarningVnd)}`
+                        : "Sẵn sàng xuất XML HTKK"}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] overflow-hidden">
               <table className="w-full text-left border-collapse text-[12.5px]">
                 <thead className="bg-[var(--raised)] text-[10.5px] uppercase text-[var(--muted)] border-b border-[var(--line)]">

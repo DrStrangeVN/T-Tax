@@ -47,17 +47,17 @@ interface AiCopilotPageProps {
   initialTab?: CopilotTab
   onNavigatePage: (page: "dashboard" | "unsorted" | "transactions" | "converter" | "accounting" | "counterparties" | "apps" | "vault" | "settings") => void
   onOpenTransaction: (txId: string) => void
-  onOpenAccountingTab: (tab: "journal" | "trial_balance" | "vat" | "hkd" | "bank" | "aging" | "assets") => void
+  onOpenAccountingTab: (tab: "journal" | "trial_balance" | "statements" | "vat" | "hkd" | "bank" | "aging" | "assets") => void
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void
 }
 
 const QUICK_PROMPTS = [
   "Tổng hợp toàn diện tình hình tài chính, rủi ro thuế & đề xuất tối ưu chi phí",
-  "Tra cứu: Hóa đơn viết tay không MST có được tính chi phí TNDN & cần hồ sơ gì?",
+  "Lập Báo cáo Tài chính (B02-DN Kết quả kinh doanh & B01-DN Cân đối kế toán)",
+  "Tính Tờ khai Thuế GTGT Mẫu 01/GTGT (chỉ tiêu [22]–[43]) chuẩn HTKK XML",
   "Kiểm toán rủi ro hóa đơn & thanh toán tiền mặt ≥ 5 triệu theo Luật 48/2024",
   "Dự báo dòng tiền, burn rate & runway 6 tháng tới",
-  "Báo cáo công nợ phải thu / phải trả theo tuổi nợ & đề xuất thu hồi",
-  "Xem Bảng Cân đối Tài khoản VAS & tổng hợp TSCĐ cần trích khấu hao"
+  "Báo cáo công nợ phải thu / phải trả theo tuổi nợ & đề xuất thu hồi"
 ]
 
 function renderInlineMarkdown(text: string): React.ReactNode[] {
@@ -376,7 +376,7 @@ export function AiCopilotPage({
     }
     if (act.kind === "open_tx") onOpenTransaction(act.target)
     else if (act.kind === "open_accounting") {
-      onOpenAccountingTab(act.target as "journal" | "trial_balance" | "vat" | "hkd" | "bank" | "aging" | "assets")
+      onOpenAccountingTab(act.target as "journal" | "trial_balance" | "statements" | "vat" | "hkd" | "bank" | "aging" | "assets")
     } else if (act.kind === "navigate") {
       onNavigatePage(act.target as Parameters<typeof onNavigatePage>[0])
     }

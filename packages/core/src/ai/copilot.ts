@@ -11,11 +11,13 @@ import type {
   CashflowAnalytics,
   CopilotAttachmentInput,
   CopilotExtractedBillDraft,
+  FinancialStatementsReport,
   FixedAssetDTO,
   LLMProviderConfig,
   LLMProviderType,
   TaxAuditReport,
   TrialBalanceRow,
+  VatDeclaration01Report,
   WorkspaceDTO
 } from "../types.js"
 
@@ -36,6 +38,8 @@ export interface CopilotToolBackend {
   getArApAging: () => Promise<ArApAgingReport>
   listFixedAssets: () => Promise<FixedAssetDTO[]>
   listCounterparties: () => Promise<Array<Record<string, unknown>>>
+  getFinancialStatements?: (dateFrom?: string, dateTo?: string) => Promise<FinancialStatementsReport>
+  getVatDeclaration01?: (dateFrom?: string, dateTo?: string) => Promise<VatDeclaration01Report>
   analyzeAttachment?: (
     att: CopilotAttachmentInput,
     preferredProvider?: LLMProviderType,
@@ -626,7 +630,46 @@ export async function runTTaxCopilot(params: {
             () => params.backend.listCounterparties(),
             (r) => `${r.length} đối tác MST`
           )
-      })
+      }),
+      ...(params.backend.getFinancialStatements
+        ? {
+            ttax_get_financial_statements: tool({
+              description:
+                "Lập Báo cáo Tài chính chuẩn VAS gồm Báo cáo Kết quả Kinh doanh (B02-DN/B02-DNN) và Bảng Cân đối Kế toán (B01-DN/B01a-DNN) kèm biên lợi nhuận gộp/ròng.",
+              inputSchema: z.object({
+                dateFrom: z.string().optional().describe("Ngày bắt đầu YYYY-MM-DD"),
+                dateTo: z.string().optional().describe("Ngày kết thúc YYYY-MM-DD")
+              }),
+              execute: async ({ dateFrom, dateTo }) =>
+                track(
+                  "ttax_get_financial_statements",
+                  "ttax",
+                  { dateFrom, dateTo },
+                  () => params.backend.getFinancialStatements!(dateFrom, dateTo),
+                  (r) => `LN trước thuế: ${fmtVnd(r.incomeStatement.profitBeforeTaxVnd)} · TS: ${fmtVnd(r.balanceSheet.totalAssetsVnd)}`
+                )
+            })
+          }
+        : {}),
+      ...(params.backend.getVatDeclaration01
+        ? {
+            ttax_get_vat_declaration_01: tool({
+              description: "Tính các chỉ tiêu [21]–[43] của Tờ khai Thuế GTGT Mẫu 01/GTGT (TT 80/2021) sẵn sàng kết xuất XML HTKK.",
+              inputSchema: z.object({
+                dateFrom: z.string().optional().describe("Ngày bắt đầu YYYY-MM-DD"),
+                dateTo: z.string().optional().describe("Ngày kết thúc YYYY-MM-DD")
+              }),
+              execute: async ({ dateFrom, dateTo }) =>
+                track(
+                  "ttax_get_vat_declaration_01",
+                  "ttax",
+                  { dateFrom, dateTo },
+                  () => params.backend.getVatDeclaration01!(dateFrom, dateTo),
+                  (r) => `[40] Phải nộp: ${fmtVnd(r.ct40PayableVnd)} · [43] Khấu trừ chuyển kỳ sau: ${fmtVnd(r.ct43NextPeriodCarryForwardVnd)}`
+                )
+            })
+          }
+        : {})
     }
 
     // Attach enabled External MCP Server Tools dynamically
@@ -726,15 +769,49 @@ export async function runTTaxCopilot(params: {
   const lines: string[] = []
 
   const wantExecutiveSummary = /tong hop toan dien|tom tat tai chinh|tinh hinh tai chinh/.test(q)
-  const wantAudit = !wantExecutiveSummary && /rui ro|kiem toan|bat thuong|trung|tien mat|canh bao|audit|loi|sai sot/.test(q)
-  const wantCashflow = !wantExecutiveSummary && /dong tien|du bao|runway|burn|dinh ky|forecast|chi phi lap|tndn|du kien/.test(q)
-  const wantAging = !wantExecutiveSummary && /cong no|phai thu|phai tra|qua han|tuoi no|ar|ap|nhac no/.test(q)
-  const wantTrial = !wantExecutiveSummary && /can doi|tai khoan|so cai|trial|but toan|1331|1121|331|131|511|642/.test(q)
-  const wantAssets = !wantExecutiveSummary && /tai san|tscd|ccdc|khau hao|phan bo|211|242/.test(q)
-  const wantCounterparties = !wantExecutiveSummary && /doi tac|nha cung cap|khach hang|mst/.test(q)
-  const wantSearch = !wantExecutiveSummary && /tim |hoa don |hd |so hd|tra cuu /.test(q)
+  const wantFinancialStatements = !wantExecutiveSummary && /bctc|bao cao tai chinh|ket qua kinh doanh|b01|b02|p&l|income statement|balance sheet|can doi ke toan|bien loi nhuan/.test(q)
+  const wantVat01 = !wantExecutiveSummary && /01\/gtgt|01 gtgt|to khai gtgt|to khai thue|htkk xml|chi tieu 22|chi tieu 40|chi tieu 43/.test(q)
+  const wantAudit = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /rui ro|kiem toan|bat thuong|trung|tien mat|canh bao|audit|loi|sai sot/.test(q)
+  const wantCashflow = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /dong tien|du bao|runway|burn|dinh ky|forecast|chi phi lap|tndn|du kien/.test(q)
+  const wantAging = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /cong no|phai thu|phai tra|qua han|tuoi no|ar|ap|nhac no/.test(q)
+  const wantTrial = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /can doi|tai khoan|so cai|trial|but toan|1331|1121|331|131|511|642/.test(q)
+  const wantAssets = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /tai san|tscd|ccdc|khau hao|phan bo|211|242/.test(q)
+  const wantCounterparties = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /doi tac|nha cung cap|khach hang|mst/.test(q)
+  const wantSearch = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /tim |hoa don |hd |so hd|tra cuu /.test(q)
 
-  if (wantAudit) {
+  if (wantFinancialStatements && params.backend.getFinancialStatements) {
+    const fs = await track(
+      "ttax_get_financial_statements",
+      "ttax",
+      {},
+      () => params.backend.getFinancialStatements!(),
+      (r) => `DT thuần ${fmtVnd(r.incomeStatement.revenueNetVnd)} · LNTT ${fmtVnd(r.incomeStatement.profitBeforeTaxVnd)}`
+    )
+    lines.push(`### ${fs.incomeStatement.title} & ${fs.balanceSheet.title}`)
+    lines.push(`- **Doanh thu thuần (Mã 10):** **${fmtVnd(fs.incomeStatement.revenueNetVnd)}**`)
+    lines.push(`- **Lợi nhuận gộp (Mã 20):** **${fmtVnd(fs.incomeStatement.grossProfitVnd)}**${fs.incomeStatement.grossMarginPct !== null ? ` (Biên gộp ${fs.incomeStatement.grossMarginPct}%)` : ""}`)
+    lines.push(`- **Lợi nhuận kế toán trước thuế (Mã 50):** **${fmtVnd(fs.incomeStatement.profitBeforeTaxVnd)}**`)
+    lines.push(`- **Thuế TNDN đã ghi sổ (821):** ${fmtVnd(fs.incomeStatement.citPostedVnd)} · **Ước tính TNDN 20%:** ${fmtVnd(fs.incomeStatement.citEstimatedVnd)}`)
+    lines.push(`- **Tổng Tài sản (Mã 270):** **${fmtVnd(fs.balanceSheet.totalAssetsVnd)}** · **Nợ phải trả (300):** ${fmtVnd(fs.balanceSheet.totalLiabilitiesVnd)} · **Vốn CSH (400):** ${fmtVnd(fs.balanceSheet.totalEquityVnd)} (${fs.balanceSheet.balanced ? "Cân đối TS = NV" : `Chênh lệch ${fmtVnd(fs.balanceSheet.diffVnd)}`})`)
+    actions.push({ label: "Mở Báo cáo Tài chính (B01/B02-DN)", kind: "open_accounting", target: "statements" })
+  } else if (wantVat01 && params.backend.getVatDeclaration01) {
+    const vat = await track(
+      "ttax_get_vat_declaration_01",
+      "ttax",
+      {},
+      () => params.backend.getVatDeclaration01!(),
+      (r) => `[40] Phải nộp ${fmtVnd(r.ct40PayableVnd)} · [43] Chuyển kỳ sau ${fmtVnd(r.ct43NextPeriodCarryForwardVnd)}`
+    )
+    lines.push(`### Tờ khai Thuế GTGT Mẫu 01/GTGT — ${vat.workspaceName} (${vat.periodLabel})`)
+    lines.push(`- **[22] Thuế GTGT còn khấu trừ kỳ trước:** ${fmtVnd(vat.ct22PriorDeductibleVnd)}`)
+    lines.push(`- **[23]/[24] Mua vào:** Giá trị ${fmtVnd(vat.ct23InputPreTaxVnd)} · Thuế GTGT **${fmtVnd(vat.ct24InputVatVnd)}** (${vat.inputInvoiceCount} HĐ)`)
+    lines.push(`- **[34]/[35] Bán ra:** Doanh thu ${fmtVnd(vat.ct34TotalSalesPreTaxVnd)} · Thuế GTGT **${fmtVnd(vat.ct35TotalSalesVatVnd)}** (${vat.outputInvoiceCount} HĐ)`)
+    lines.push(`- **[40] Thuế GTGT còn phải nộp:** **${fmtVnd(vat.ct40PayableVnd)}** · **[43] Khấu trừ chuyển kỳ sau:** **${fmtVnd(vat.ct43NextPeriodCarryForwardVnd)}**`)
+    if (vat.sales8ReducedPreTaxVnd > 0) {
+      lines.push(`- *Lưu ý giảm thuế 8%:* Doanh số 8% là ${fmtVnd(vat.sales8ReducedPreTaxVnd)} (VAT ${fmtVnd(vat.sales8ReducedVatVnd)}), đã gộp vào chỉ tiêu [32]/[33] theo quy định HTKK.`)
+    }
+    actions.push({ label: "Mở Tờ khai GTGT & Xuất XML HTKK", kind: "open_accounting", target: "vat" })
+  } else if (wantAudit) {
     const audit = await track(
       "ttax_run_tax_audit",
       "ttax",

@@ -94,6 +94,13 @@ docker compose up -d --build
 Phát hành theo giấy phép **MIT** ([LICENSE](LICENSE)). Xem [NOTICE](NOTICE) để biết chi tiết ghi nhận dự án gốc `vas3k/TaxHacker` và các chuẩn dữ liệu hóa đơn điện tử Việt Nam.
 
 
+## Nâng cấp 0.2.0
+
+- **Bộ Báo cáo Tài chính chuẩn VAS (`B02-DN`/`B02-DNN` & `B01-DN`/`B01a-DNN`):** Tự động lập Báo cáo Kết quả Kinh doanh và Bảng Cân đối Kế toán (TT 99/2025, TT 200, TT 133, HKD 2026) kèm biên lợi nhuận gộp/ròng, kiểm chứng cân đối `Tài sản = Nguồn vốn` và xuất Excel 3 sheet (`B02-DN` + `B01-DN` + `CĐTK`).
+- **Kết chuyển cuối kỳ TK 911 một chạm:** Tự động kết chuyển Doanh thu/Chi phí → `911` → `421` kèm tùy chọn trích thuế TNDN 20% (`821`/`3334`), chống kết chuyển trùng, kiểm soát khóa sổ và giữ nguyên số liệu B02-DN sau khi kết chuyển.
+- **Tờ khai Thuế GTGT Mẫu 01/GTGT & Xuất XML HTKK (`01_GTGT_*.xml`):** Tính trực tiếp chỉ tiêu `[21]`–`[43]` (hỗ trợ nhóm giảm thuế 8% và lưu chỉ tiêu `[22]` chuyển kỳ trước), xuất XML nạp thẳng vào HTKK và xuất Sổ Nhật ký chung `S03a-DN` Excel.
+- **MCP v2 (18 tools) + Hiệu năng & Thiết kế Option 01:** Bổ sung tool `ttax_get_financial_statements`, `ttax_get_vat_declaration_01`, tăng tốc `getTrialBalance` bằng SQL `GROUP BY` + composite indexes, loại bỏ truy vấn thừa trong Kế toán VAS và đồng bộ hệ màu Option 01 Cupertino Liquid Monolith (Emerald Studio Finance).
+
 ## Nâng cấp 0.1.1
 
 - Backup v2 lưu toàn bộ 23 bảng thuộc workspace; hai bảng cache tỷ giá/pháp lý dùng chung không thuộc bản sao lưu workspace. Đọc được ZIP v1. Credential kết nối không đi vào ZIP; cấu hình lại kết nối sau khi phục hồi trên máy khác. Restore không ghi đè workspace đã khóa sổ và kiểm tra quan hệ/tệp trước khi commit.

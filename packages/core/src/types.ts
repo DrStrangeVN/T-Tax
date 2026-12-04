@@ -543,3 +543,97 @@ export interface AiCopilotSession {
   createdAt: string
   updatedAt: string
 }
+
+export interface FinancialStatementRow {
+  code: string
+  name: string
+  accountHint?: string
+  amountVnd: number
+  priorAmountVnd?: number | null
+  isSubtotal?: boolean
+  isTotal?: boolean
+  indent?: number
+}
+
+export interface FinancialStatementsReport {
+  regime: AccountingRegime
+  dateFrom?: string
+  dateTo?: string
+  generatedAt: string
+  incomeStatement: {
+    formCode: string
+    title: string
+    rows: FinancialStatementRow[]
+    revenueNetVnd: number
+    grossProfitVnd: number
+    operatingProfitVnd: number
+    profitBeforeTaxVnd: number
+    citPostedVnd: number
+    citEstimatedVnd: number
+    netProfitVnd: number
+    grossMarginPct: number | null
+    netMarginPct: number | null
+  }
+  balanceSheet: {
+    formCode: string
+    title: string
+    assetRows: FinancialStatementRow[]
+    equityLiabilityRows: FinancialStatementRow[]
+    totalAssetsVnd: number
+    totalLiabilitiesVnd: number
+    totalEquityVnd: number
+    totalLiabilitiesAndEquityVnd: number
+    unclosedPeriodProfitVnd: number
+    balanced: boolean
+    diffVnd: number
+  }
+}
+
+export interface VatDeclaration01Report {
+  workspaceName: string
+  workspaceTaxCode: string
+  periodLabel: string
+  taxPeriodType: "monthly" | "quarterly"
+  year: number
+  periodNumber: number
+  priorCarryForwardVnd: number // [22]
+  ct21NoActivity: boolean
+  ct22PriorDeductibleVnd: number
+  ct23InputPreTaxVnd: number
+  ct24InputVatVnd: number
+  ct25DeductibleInputVatVnd: number
+  ct26SalesExemptVnd: number // KCT
+  ct27SalesTaxableTotalVnd: number
+  ct28SalesVatTotalVnd: number
+  ct29Sales0Vnd: number
+  ct30Sales5PreTaxVnd: number
+  ct31Sales5VatVnd: number
+  ct32Sales10PreTaxVnd: number // Includes 8% reduced rate for HTKK 01/GTGT box [32]
+  ct33Sales10VatVnd: number // Includes 8% reduced rate VAT for box [33]
+  ct32aSalesNoDeclareVnd: number // KKKNT
+  ct34TotalSalesPreTaxVnd: number
+  ct35TotalSalesVatVnd: number
+  ct36PeriodNetVatVnd: number
+  ct40aPayableVnd: number
+  ct40PayableVnd: number
+  ct41RemainingDeductibleVnd: number
+  ct43NextPeriodCarryForwardVnd: number
+  sales8ReducedPreTaxVnd: number
+  sales8ReducedVatVnd: number
+  inputInvoiceCount: number
+  outputInvoiceCount: number
+  nonCashWarningVnd: number
+  byRate: Array<{ vatRate: string; inputPreTax: number; inputVat: number; outputPreTax: number; outputVat: number }>
+}
+
+export interface PeriodClosingResult {
+  posted: boolean
+  voucherNo?: string
+  entryId?: string
+  revenueClosedVnd: number
+  expenseClosedVnd: number
+  citAccruedVnd: number
+  netProfitVnd: number
+  lineCount: number
+  message?: string
+}
