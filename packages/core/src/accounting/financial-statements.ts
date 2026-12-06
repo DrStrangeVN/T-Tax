@@ -891,7 +891,7 @@ export function renderHtkk01GtgtXml(report: VatDeclaration01Report, opts: { addr
       <TTinDVu>
         <maDVu>T-TAX</maDVu>
         <tenDVu>T-Tax Vietnam AI Accounting</tenDVu>
-        <pbanDVu>0.2.0</pbanDVu>
+        <pbanDVu>0.3.0</pbanDVu>
         <ttinNhaCCapDVu>T-Tax</ttinNhaCCapDVu>
       </TTinDVu>
       <TTinTKhaiThue>

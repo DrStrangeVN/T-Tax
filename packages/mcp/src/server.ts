@@ -10,7 +10,7 @@ import * as z from "zod/v4"
 import { DEFAULT_VN_LEGAL_RULES } from "@t-tax/core"
 import type { TTaxService } from "@t-tax/db"
 
-export const TTAX_MCP_VERSION = "0.2.0"
+export const TTAX_MCP_VERSION = "0.3.0"
 const CHARACTER_LIMIT = 25_000
 
 const ResponseFormatSchema = z
@@ -66,6 +66,8 @@ function buildServerInstructions(service: TTaxService, defaultWorkspaceId?: stri
     `- ttax_get_trial_balance / ttax_get_account_ledger: VAS Trial Balance and account-level General Ledger with running balance.`,
     `- ttax_get_financial_statements: Full VAS Financial Statements — Income Statement (B02-DN/B02-DNN), Balance Sheet (B01-DN/B01a-DNN) & Cash Flow Statement Direct Method (B03-DN/B03-DNN) with period comparison.`,
     `- ttax_get_vat_declaration_01: Official Vietnam VAT Return Form 01/GTGT ([21]-[43], [37]/[38] adjustments, [25] non-cash option, 8% appendix) ready for HTKK 5.x XML export.`,
+    `- ttax_get_cit_declaration_03: Official Vietnam CIT Finalization Form 03/TNDN (A1 profit, auto B4 non-deductible add-backs, C3a loss carry-forward, 15%/17%/20% CIT rates, NĐ 91/2022 80% provisional check) ready for HTKK 5.x XML.`,
+    `- ttax_get_hkd_declaration_01_cnkd: Vietnam Household Business Return Form 01/CNKD ([28]-[32] 4-sector VAT+PIT, 01-2/BK-HĐKD expenses, 500M exempt & 1B NĐ 70/2025 POS e-invoice threshold radar).`,
     `- ttax_run_tax_audit: Automated Vietnam tax risk & anomaly scanner (duplicate invoices, non-cash 5M/20M violations, vendor category drift, price spikes, MST risk).`,
     `- ttax_get_cashflow_forecast: Live cash position (TK 111+112), burn rate, runway, recurring bills & 3/6/12-month tax + cashflow forecast.`,
     `- ttax_get_ar_ap_aging: Accounts Receivable (131) & Accounts Payable (331) aging buckets (0-30, 31-60, 61-90, >90 days).`,
@@ -191,6 +193,22 @@ export const TTAX_MCP_TOOL_CATALOG: TTaxMcpToolDescriptor[] = [
     sampleArgs: { response_format: "markdown" }
   },
   {
+    name: "ttax_get_cit_declaration_03",
+    title: "Quyết toán Thuế TNDN Mẫu 03/TNDN",
+    description: "Lập Tờ khai Quyết toán TNDN 03/TNDN (A1, tự động bóc chi phí không được trừ B4, chuyển lỗ C3a, thuế suất 15/17/20%, kiểm tra 80% tạm nộp NĐ 91/2022).",
+    readOnly: true,
+    category: "analytics",
+    sampleArgs: { response_format: "markdown" }
+  },
+  {
+    name: "ttax_get_hkd_declaration_01_cnkd",
+    title: "Tờ khai Hộ kinh doanh Mẫu 01/CNKD",
+    description: "Tính tờ khai 01/CNKD 4 nhóm ngành nghề (TT 40/2021), phụ lục chi phí 01-2/BK-HĐKD, theo dõi ngưỡng miễn thuế 500 triệu & HĐĐT máy tính tiền 1 tỷ (NĐ 70/2025).",
+    readOnly: true,
+    category: "analytics",
+    sampleArgs: { response_format: "markdown" }
+  },
+  {
     name: "ttax_run_tax_audit",
     title: "Kiểm toán Rủi ro Thuế & Bất thường",
     description: "Quét 100% sổ sách phát hiện trùng HĐ, tiền mặt vượt ngưỡng 5tr/20tr, MST rủi ro, lệch danh mục, tăng giá đột biến.",
@@ -285,6 +303,8 @@ export const TTAX_MCP_RESOURCES_CATALOG = [
   { uri: "ttax://audit/anomalies", title: "Báo cáo Kiểm toán Rủi ro Thuế", mimeType: "application/json" },
   { uri: "ttax://reports/cashflow-forecast", title: "Phân tích Dòng tiền, Burn & Runway", mimeType: "application/json" },
   { uri: "ttax://reports/financial-statements", title: "Báo cáo Tài chính VAS (B02-DN, B01-DN & B03-DN)", mimeType: "application/json" },
+  { uri: "ttax://reports/cit-declaration-03", title: "Tờ khai Quyết toán Thuế TNDN (03/TNDN)", mimeType: "application/json" },
+  { uri: "ttax://reports/hkd-declaration-01-cnkd", title: "Tờ khai Thuế Hộ kinh doanh (01/CNKD)", mimeType: "application/json" },
   { uri: "ttax://legal/vn-tax-rules", title: "Bộ nhớ Pháp lý Thuế VN (TT99/NĐ70/Luật GTGT 48)", mimeType: "application/json" },
   { uri: "ttax://transactions/{transactionId}", title: "Chi tiết một giao dịch theo ID (Template)", mimeType: "application/json" }
 ]
@@ -294,7 +314,8 @@ export const TTAX_MCP_PROMPTS_CATALOG = [
   { name: "vat_period_closing_review", title: "Rà soát Khóa sổ & Tờ khai GTGT", description: "Đối chiếu Bảng kê GTGT, TK 1331/3331 và chuẩn bị kết chuyển cuối kỳ." },
   { name: "cashflow_runway_forecast", title: "Dự báo Dòng tiền & Nghĩa vụ Thuế", description: "Phân tích burn rate, runway, chi phí định kỳ và dự báo 3/6/12 tháng." },
   { name: "ar_ap_debt_followup", title: "Kế hoạch Thu hồi Công nợ AR/AP", description: "Phân tích tuổi nợ quá hạn và soạn mẫu nhắc nợ đối tác." },
-  { name: "expense_optimization_review", title: "Tối ưu Chi phí & Định phí", description: "Phát hiện định phí lặp, biến động giá NCC và tối ưu chi phí được trừ TNDN." }
+  { name: "expense_optimization_review", title: "Tối ưu Chi phí & Định phí", description: "Phát hiện định phí lặp, biến động giá NCC và tối ưu chi phí được trừ TNDN." },
+  { name: "cit_03_finalization_review", title: "Rà soát Quyết toán Thuế TNDN (03/TNDN)", description: "Kiểm tra chi phí loại trừ B4, chuyển lỗ C3a, quy tắc tạm nộp 80% NĐ 91/2022 và chuẩn bị XML 03/TNDN." }
 ]
 
 /**
@@ -880,6 +901,97 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     )
   )
 
+  // ---- 13d. ttax_get_cit_declaration_03 ----
+  server.registerTool(
+    "ttax_get_cit_declaration_03",
+    {
+      title: "Get Vietnam CIT Finalization Form 03/TNDN",
+      description:
+        "Compute official Vietnam CIT Finalization Form 03/TNDN (A1 profit before tax, automatic B4 non-deductible expense add-backs, C3a loss carry-forward, 15%/17%/20% CIT rate, E provisional paid, and Decree 91/2022 80% rule compliance).",
+      inputSchema: z.strictObject({
+        workspace_id: z.string().optional(),
+        date_from: z.string().optional().describe("Start date YYYY-MM-DD"),
+        date_to: z.string().optional().describe("End date YYYY-MM-DD"),
+        cit_rate_pct: z.number().min(1).max(50).optional().describe("CIT rate % (default 20; SME 15/17 under Law 67/2025)"),
+        prior_loss_carry_forward_vnd: z.number().min(0).optional().describe("Box [C3a] prior loss carry-forward"),
+        provisional_cit_paid_vnd: z.number().min(0).optional().describe("Box [E] provisional CIT paid in year"),
+        response_format: ResponseFormatSchema
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    wrap(
+      "ttax_get_cit_declaration_03",
+      ({
+        workspace_id,
+        date_from,
+        date_to,
+        cit_rate_pct,
+        prior_loss_carry_forward_vnd,
+        provisional_cit_paid_vnd,
+        response_format
+      }) => {
+        const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+        const cit = service.getCitDeclaration03(wsId, {
+          dateFrom: date_from,
+          dateTo: date_to,
+          citRatePct: cit_rate_pct,
+          priorLossCarryForwardVnd: prior_loss_carry_forward_vnd,
+          provisionalCitPaidVnd: provisional_cit_paid_vnd
+        })
+        const md = [
+          `# Tờ khai Quyết toán Thuế TNDN Mẫu 03/TNDN (${cit.periodLabel} · ${cit.periodFromDmy} – ${cit.periodToDmy})`,
+          `- **[A1] Lợi nhuận kế toán trước thuế:** ${fmtVnd(cit.a1AccountingProfitBeforeTaxVnd)}`,
+          `- **[B4] Chi phí không được trừ tự động phát hiện:** ${fmtVnd(cit.b4AutoNonDeductibleExpensesVnd)} (${cit.nonDeductibleItems.length} chứng từ)`,
+          `- **[C1] Thu nhập chịu thuế:** ${fmtVnd(cit.c1TaxableIncomeVnd)} · **[C3a] Chuyển lỗ:** ${fmtVnd(cit.c3aPriorLossCarryForwardVnd)} · **[C4] TN tính thuế:** **${fmtVnd(cit.c4AssessableIncomeVnd)}**`,
+          `- **[C10] Tổng thuế TNDN (${cit.citRatePct}%):** **${fmtVnd(cit.c10TotalCitPayableVnd)}**`,
+          `- **[E] Đã tạm nộp 4 quý:** ${fmtVnd(cit.eProvisionalCitPaidVnd)} (${cit.provisionalRatioPct}% · ${cit.compliant80PctRule ? "Đạt mốc 80% NĐ 91/2022" : `Thiếu ${fmtVnd(cit.shortfall80PctVnd)} so với 80%`})`,
+          `- **[G] Còn phải nộp / Nộp thừa:** **${fmtVnd(cit.gRemainingCitPayableVnd)}**`
+        ].join("\n")
+        return formatResult(response_format, md, cit as unknown as Record<string, unknown>)
+      }
+    )
+  )
+
+  // ---- 13e. ttax_get_hkd_declaration_01_cnkd ----
+  server.registerTool(
+    "ttax_get_hkd_declaration_01_cnkd",
+    {
+      title: "Get Vietnam Household Business Return Form 01/CNKD",
+      description:
+        "Compute Vietnam Household Business Tax Return Form 01/CNKD ([28]-[32] across all 4 TT 40/2021 sectors, 01-2/BK-HĐKD expenses, 500M exempt threshold and 1B VND NĐ 70/2025 POS e-invoice mandate check).",
+      inputSchema: z.strictObject({
+        workspace_id: z.string().optional(),
+        date_from: z.string().optional(),
+        date_to: z.string().optional(),
+        primary_sector: z.enum(["pp", "dv", "sx", "khac"]).optional(),
+        annual_exempt_threshold_vnd: z.number().min(0).optional(),
+        response_format: ResponseFormatSchema
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    wrap(
+      "ttax_get_hkd_declaration_01_cnkd",
+      ({ workspace_id, date_from, date_to, primary_sector, annual_exempt_threshold_vnd, response_format }) => {
+        const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+        const hkd = service.getHkdDeclaration01Cnkd(wsId, {
+          dateFrom: date_from,
+          dateTo: date_to,
+          primarySector: primary_sector,
+          annualExemptThresholdVnd: annual_exempt_threshold_vnd
+        })
+        const md = [
+          `# Tờ khai Thuế Hộ kinh doanh Mẫu 01/CNKD (${hkd.periodLabel} · ${hkd.periodFromDmy} – ${hkd.periodToDmy})`,
+          `- **[32] Tổng Doanh thu kỳ:** **${fmtVnd(hkd.totalRevenueVnd)}** · **Lũy kế năm:** ${fmtVnd(hkd.ytdRevenueVnd)}`,
+          `- **Thuế GTGT:** ${fmtVnd(hkd.totalVatTaxVnd)} · **Thuế TNCN:** ${fmtVnd(hkd.totalPitTaxVnd)} · **Tổng cộng:** **${fmtVnd(hkd.totalTaxPayableVnd)}**`,
+          `- **Ngưỡng miễn thuế (${fmtVnd(hkd.annualExemptThresholdVnd)}):** ${hkd.exemptProgressPct}% (${hkd.belowExemptThreshold ? "Dưới ngưỡng miễn thuế" : "Thuộc diện nộp thuế"})`,
+          `- **Ngưỡng HĐĐT Máy tính tiền (1 tỷ — NĐ 70/2025):** ${hkd.cashRegisterProgressPct}% (${hkd.cashRegisterRequired ? "BẮT BUỘC" : "Chưa bắt buộc"})`,
+          `- **Phụ lục 01-2/BK-HĐKD Chi phí:** ${fmtVnd(hkd.expenseBreakdown.totalExpenseVnd)} · Thu − Chi: ${fmtVnd(hkd.netOperatingMarginVnd)}`
+        ].join("\n")
+        return formatResult(response_format, md, hkd as unknown as Record<string, unknown>)
+      }
+    )
+  )
+
   // ---- Write Tools (guarded by opts.readOnly) ----
   if (!opts.readOnly) {
     // 14. ttax_create_transaction
@@ -1074,6 +1186,28 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
   )
 
   server.registerResource(
+    "cit-declaration-03",
+    "ttax://reports/cit-declaration-03",
+    { title: "CIT Finalization 03/TNDN", description: "Live Vietnam CIT Finalization Form 03/TNDN with auto B4 non-deductible add-backs and NĐ 91/2022 80% rule check", mimeType: "application/json" },
+    async (uri) => {
+      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const cit = service.getCitDeclaration03(wsId)
+      return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(cit, null, 2) }] }
+    }
+  )
+
+  server.registerResource(
+    "hkd-declaration-01-cnkd",
+    "ttax://reports/hkd-declaration-01-cnkd",
+    { title: "HKD Tax Return 01/CNKD", description: "Live Vietnam Household Business Return Form 01/CNKD with 500M exempt & 1B POS e-invoice threshold progress", mimeType: "application/json" },
+    async (uri) => {
+      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const hkd = service.getHkdDeclaration01Cnkd(wsId)
+      return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(hkd, null, 2) }] }
+    }
+  )
+
+  server.registerResource(
     "vn-tax-rules",
     "ttax://legal/vn-tax-rules",
     { title: "Vietnam Tax Legal Rules", description: "Built-in Vietnam legal knowledge base (TT99/2025, ND 70/2025, Law 48/2024)", mimeType: "application/json" },
@@ -1208,6 +1342,25 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
           content: {
             type: "text",
             text: "Gọi ttax_get_financial_overview, ttax_get_cashflow_forecast và ttax_list_assets_depreciation. Đánh giá các nhóm chi phí chiếm tỷ trọng cao nhất, liệt kê chi phí định kỳ có thể tối ưu và kiểm tra lịch trích khấu hao TSCĐ/CCDC để đảm bảo ghi nhận đầy đủ chi phí hợp lý."
+          }
+        }
+      ]
+    })
+  )
+
+  server.registerPrompt(
+    "cit_03_finalization_review",
+    {
+      title: "Rà soát Quyết toán Thuế TNDN (03/TNDN)",
+      description: "Rà soát chi phí loại trừ B4, chuyển lỗ C3a, quy tắc tạm nộp 80% NĐ 91/2022 và chuẩn bị nộp 03/TNDN."
+    },
+    async () => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: "Gọi ttax_get_cit_declaration_03, ttax_get_financial_statements và ttax_run_tax_audit. Đối chiếu Lợi nhuận kế toán trước thuế [A1] với các khoản chi phí không được trừ tự động phát hiện [B4], đánh giá mức độ tuân thủ quy tắc tạm nộp 80% theo NĐ 91/2022 và đề xuất các chứng từ cần bổ sung trước khi kết xuất XML 03/TNDN nạp HTKK."
           }
         }
       ]

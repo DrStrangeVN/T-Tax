@@ -118,7 +118,7 @@ export function computeVietnamTaxDeadlines(
       dueDateVi: toVi(citDue),
       daysLeft: citDaysLeft,
       status: classifyStatus(citDaysLeft, 10),
-      targetTab: "statements",
+      targetTab: "cit",
       note: "Tổng tạm nộp 4 quý tối thiểu 80% số thuế TNDN phải nộp cả năm (NĐ 91/2022)."
     })
 
@@ -136,7 +136,7 @@ export function computeVietnamTaxDeadlines(
       dueDateVi: toVi(annualDue),
       daysLeft: annualDaysLeft,
       status: classifyStatus(annualDaysLeft, 15),
-      targetTab: "statements",
+      targetTab: "cit",
       note: "Chậm nhất ngày cuối cùng của tháng thứ 3 kể từ ngày kết thúc năm tài chính (31/03)."
     })
   } else {

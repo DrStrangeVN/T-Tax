@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 — 2026-12-06
+
+- Add complete **Vietnam CIT Finalization Form `03/TNDN` (TT 80/2021/TT-BTC)** engine with automatic non-deductible expense add-back detection (`[B4]` from cash ≥ 5M/20M threshold, non-deductible categories, closed/risk MST vendors, compliance errors), prior loss carry-forward `[C3a]`, SME 15%/17%/20% CIT rates (Law 67/2025/QH15), **Decree 91/2022 80% quarterly provisional tax compliance radar**, **HTKK 5.x XML (`03_TNDN_*.xml`, `maTKhai=892`)**, and 2-sheet Excel (`03/TNDN` + `Bảng kê B4`).
+- Upgrade **Household Business (HKD 2026 — Bỏ thuế khoán)** to full **Form `01/CNKD` (TT 40/2021)** across all 4 sector groups (`[28]`–`[32]`, auto-splitting multi-sector `S1-DT-*` ledger lines), embedded **Appendix `01-2/BK-HĐKD`** operating expense schedule, live **500M VND annual exempt threshold** & **1B VND NĐ 70/2025 mandatory POS/cash-register e-invoice** progress bars, **HTKK XML (`01_CNKD_*.xml`, `maTKhai=473`)**, and 3-sheet HKD Excel workbook (`S1-HKD` + `S2-HKD` + `01/CNKD`).
+- Add **3-Way GDT E-Invoice Portal ↔ Ledger Reconciliation** (inspired by Bizzi / MISA): reconcile live GDT Portal queries or uploaded GDT Excel/CSV exports against local T-Tax books to catch missing invoices on either side, amount/VAT discrepancies, and cancelled/replaced/adjusted GDT invoice statuses (`tthai=4/5/6`), with full Excel diff export.
+- Upgrade **Bank Reconciliation & Tax Risk Audit**: add 1-to-N batch payment detection (single bank movement matching 2–3 vendor invoices), Vietnam bank narrative intent classifier (bank fees, deposit interest, tax payment, payroll, cash transfer), 1-click **Auto-Confirm High-Confidence Matches (≥85%)** with lock-date enforcement, Bank Reconciliation Statement Excel export, plus 3 new deep tax audit rules (`SAME_DAY_SPLIT_CASH_VIOLATION` per Art. 26 Decree 181/2025, `VAT_RATE_ARITHMETIC_MISMATCH`, `FUTURE_DOCUMENT_DATE`).
+- Upgrade **`@t-tax/mcp` to v0.3.0** (20 built-in tools, 9 resources, 6 workflow prompts) adding `ttax_get_cit_declaration_03`, `ttax_get_hkd_declaration_01_cnkd`, resources `ttax://reports/cit-declaration-03` & `ttax://reports/hkd-declaration-01-cnkd`, prompt `cit_03_finalization_review`, and wire both tools into T-Tax AI Copilot & Desktop/Web parity.
+
 ## 0.2.0 — 2026-12-04
 
 - Add complete Vietnam VAS Financial Statements (`B02-DN`/`B02-DNN` Income Statement & `B01-DN`/`B01a-DNN` Balance Sheet) supporting `TT99_2025`, `TT200_2014`, `TT133_2016`, and `HKD_2026` with live Gross/Net margins, automatic Assets = Liabilities + Equity reconciliation, and multi-sheet Excel export (`B02-DN` + `B01-DN` + `CĐTK`).

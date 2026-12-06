@@ -178,6 +178,14 @@ test("T-Tax macOS Desktop E2E: Liquid Glass UI, Shortcuts, XML Ingest, Approval 
     await expect(page.locator("text=[37] ĐC giảm:").first()).toBeVisible({ timeout: 5_000 })
     await expect(page.locator('button:has-text("XML 01/GTGT (HTKK)")').first()).toBeVisible({ timeout: 5_000 })
 
+    // Verify 03/TNDN CIT Finalization & 01/CNKD HKD 2026 tabs
+    await page.click('button:has-text("Quyết toán 03/TNDN")')
+    await expect(page.locator("text=Tờ khai Quyết toán Thuế TNDN Mẫu 03/TNDN").first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('button:has-text("XML 03/TNDN (HTKK)")').first()).toBeVisible({ timeout: 5_000 })
+    await page.click('button:has-text("01/CNKD & HKD")')
+    await expect(page.locator("text=Bảng tính Tờ khai Mẫu 01/CNKD").first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('button:has-text("XML 01/CNKD (HTKK)")').first()).toBeVisible({ timeout: 5_000 })
+
     // Verify AR/AP Aging & Fixed Assets tabs in Accounting
     await page.click('button:has-text("Công nợ AR/AP")')
     await expect(page.locator("text=Tổng Phải thu (AR 131)").first()).toBeVisible({ timeout: 10_000 })

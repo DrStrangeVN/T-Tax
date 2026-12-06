@@ -1,6 +1,7 @@
 import ExcelJS from "exceljs"
 import { parse as parseCsvString } from "@fast-csv/parse"
 import { differenceInCalendarDays, parseISO } from "date-fns"
+import type { BankRowIntent } from "../types.js"
 
 export interface ParsedBankRow {
   txDate: string
@@ -25,8 +26,46 @@ export interface TransactionCandidate {
 export interface BankMatchSuggestion {
   bankRowIndex: number
   transactionId: string
+  batchTransactionIds?: string[]
   confidence: number
   reason: string
+}
+
+/**
+ * Classifies common Vietnam bank statement line narratives (VCB, TCB, MB, BIDV, ACB, VPB, TPB)
+ * into accounting quick-post intents.
+ */
+export function classifyBankRowIntent(row: Pick<ParsedBankRow, "description" | "debitAmount" | "creditAmount">): BankRowIntent {
+  const d = row.description
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .toUpperCase()
+
+  if (row.debitAmount > 0) {
+    if (/(PHI CHUYEN|PHI QL|PHI QUAN LY|PHI DUY TRI|SMS BANKING|PHI DICH VU|CHARGE|SERVICE FEE|VAT PHI|THU PHI)/.test(d)) {
+      return { kind: "bank_fee", label: "Phí ngân hàng", suggestedCounterAccount: "6425" }
+    }
+    if (/(NOP THUE|NSNN|KHO BAC|KBNN|THUE GTGT|THUE TNDN|THUE TNCN|MON BAI)/.test(d)) {
+      return { kind: "tax_payment", label: "Nộp thuế NSNN", suggestedCounterAccount: "3331" }
+    }
+    if (/(CHI LUONG|TRA LUONG|PAYROLL|SALARY|BHXH|BAO HIEM XA HOI)/.test(d)) {
+      return { kind: "payroll", label: "Chi lương / BHXH", suggestedCounterAccount: "334" }
+    }
+    if (/(RUT TIEN MAT|RUT QUY|CASH WITHDRAW)/.test(d)) {
+      return { kind: "cash_transfer", label: "Rút tiền mặt về quỹ", suggestedCounterAccount: "1111" }
+    }
+  }
+  if (row.creditAmount > 0) {
+    if (/(TRA LAI|LAI TIEN GUI|INTEREST|LAI NHAP GOC)/.test(d)) {
+      return { kind: "interest", label: "Lãi tiền gửi NH", suggestedCounterAccount: "515" }
+    }
+    if (/(NOP TIEN MAT|GUI TIEN MAT|CASH DEPOSIT)/.test(d)) {
+      return { kind: "cash_transfer", label: "Nộp tiền mặt vào NH", suggestedCounterAccount: "1111" }
+    }
+  }
+  return { kind: "other", label: "Giao dịch đối tác" }
 }
 
 function normalizeDateCell(raw: string): string {
@@ -203,6 +242,63 @@ export function matchBankRowsToTransactions(
     if (best) {
       usedTxIds.add(best.transactionId)
       suggestions.push(best)
+      continue
+    }
+
+    // 1-to-N batch payment detection: 1 bank movement paying 2..4 invoices of same vendor/direction summing to exact amount
+    const isDebit = row.debitAmount > 0
+    const bankAmt = isDebit ? row.debitAmount : row.creditAmount
+    const targetDir: "input" | "output" = isDebit ? "input" : "output"
+    if (bankAmt > 0) {
+      const byVendor = new Map<string, TransactionCandidate[]>()
+      for (const tx of transactions) {
+        if (usedTxIds.has(tx.id) || tx.direction !== targetDir || tx.totalAmount <= 0 || tx.totalAmount >= bankAmt) continue
+        const vKey = (tx.merchantTaxCode || tx.merchant || "").trim().toUpperCase()
+        if (!vKey) continue
+        const arr = byVendor.get(vKey) ?? []
+        arr.push(tx)
+        byVendor.set(vKey, arr)
+      }
+      let batchHit: { ids: string[]; vendor: string; diff: number } | null = null
+      for (const [vendor, group] of byVendor) {
+        if (group.length < 2) continue
+        const candidates = group.slice(0, 10)
+        // Check pairs and triples summing to bankAmt within 10,000 VND tolerance
+        outer: for (let i = 0; i < candidates.length; i++) {
+          for (let j = i + 1; j < candidates.length; j++) {
+            const sum2 = candidates[i]!.totalAmount + candidates[j]!.totalAmount
+            if (Math.abs(sum2 - bankAmt) <= 10_000) {
+              batchHit = { ids: [candidates[i]!.id, candidates[j]!.id], vendor, diff: Math.abs(sum2 - bankAmt) }
+              break outer
+            }
+            for (let k = j + 1; k < candidates.length; k++) {
+              const sum3 = sum2 + candidates[k]!.totalAmount
+              if (Math.abs(sum3 - bankAmt) <= 10_000) {
+                batchHit = {
+                  ids: [candidates[i]!.id, candidates[j]!.id, candidates[k]!.id],
+                  vendor,
+                  diff: Math.abs(sum3 - bankAmt)
+                }
+                break outer
+              }
+            }
+          }
+        }
+        if (batchHit) break
+      }
+      if (batchHit) {
+        for (const id of batchHit.ids) usedTxIds.add(id)
+        const hasVendorToken =
+          batchHit.vendor.length >= 4 && descUpper.includes(batchHit.vendor.slice(0, Math.min(10, batchHit.vendor.length)))
+        const conf = Number(Math.min(0.95, (batchHit.diff === 0 ? 0.82 : 0.72) + (hasVendorToken ? 0.1 : 0)).toFixed(2))
+        suggestions.push({
+          bankRowIndex: idx,
+          transactionId: batchHit.ids[0]!,
+          batchTransactionIds: batchHit.ids,
+          confidence: conf,
+          reason: `Thanh toán gộp ${batchHit.ids.length} hóa đơn cùng đối tác (${batchHit.diff === 0 ? "khớp chính xác" : `lệch ${batchHit.diff.toLocaleString("vi-VN")}₫`})`
+        })
+      }
     }
   }
 

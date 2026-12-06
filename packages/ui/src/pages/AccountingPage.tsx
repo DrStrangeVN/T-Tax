@@ -12,11 +12,16 @@ import {
   Plus,
   X,
   ArrowRightLeft,
-  Landmark
+  Landmark,
+  Sparkles,
+  AlertTriangle,
+  ShieldCheck
 } from "lucide-react"
 import type {
   AccountLedgerRow,
   BankMatchItem,
+  BankRowIntent,
+  HkdDeclaration01CnkdReport,
   HkdTaxSectorCode,
   OpeningBalanceRow,
   TrialBalanceRow,
@@ -30,8 +35,9 @@ import { MoneyInput } from "../components/MoneyInput.js"
 import { formatDateVi, formatMoney } from "../utils/format.js"
 import { ArApAgingTab, FixedAssetsTab } from "./AccountingAdvancedTabs.js"
 import { FinancialStatementsTab } from "./FinancialStatementsTab.js"
+import { CitDeclarationTab } from "./CitDeclarationTab.js"
 
-export type AccountingTabId = "journal" | "trial_balance" | "statements" | "vat" | "hkd" | "bank" | "aging" | "assets"
+export type AccountingTabId = "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "bank" | "aging" | "assets"
 
 interface AccountingProps {
   workspace: WorkspaceDTO
@@ -86,6 +92,7 @@ interface BankStmtRow {
   } | null
   matches?: BankMatchItem[]
   matchedTotalVnd?: number
+  intent?: BankRowIntent
 }
 
 interface AccountOption {
@@ -272,6 +279,8 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
   const [journalSearch, setJournalSearch] = useState("")
   const [trialRows, setTrialRows] = useState<TrialBalanceRow[]>([])
   const [vatReport, setVatReport] = useState<VatDeclaration01Report | null>(null)
+  const [hkdReport, setHkdReport] = useState<HkdDeclaration01CnkdReport | null>(null)
+  const [hkdExemptInput, setHkdExemptInput] = useState<number>(500_000_000)
   const [priorVatCarryInput, setPriorVatCarryInput] = useState<number>(0)
   const [vatAdjust37Input, setVatAdjust37Input] = useState<number>(0)
   const [vatAdjust38Input, setVatAdjust38Input] = useState<number>(0)
@@ -348,15 +357,19 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
       const wantTx = forceAll || tab === "vat" || tab === "hkd" || tab === "bank"
       const wantBank = forceAll || tab === "bank"
       const wantVat01 = forceAll || tab === "vat"
+      const wantHkd01 = forceAll || tab === "hkd"
       const wantAccounts = forceAll || tab === "journal" || accounts.length === 0
 
-      const [je, tb, tx, bk, accs, vat01] = await Promise.all([
+      const [je, tb, tx, bk, accs, vat01, hkd01] = await Promise.all([
         wantJournal ? transport.listJournalEntries(workspace.id, range) : Promise.resolve(null),
         wantTb ? transport.getTrialBalance(workspace.id, range) : Promise.resolve(null),
         wantTx ? transport.listTransactions(workspace.id, { ...range, lightweight: true, limit: 2000 }) : Promise.resolve(null),
         wantBank ? transport.listBankStatements(workspace.id) : Promise.resolve(null),
         wantAccounts ? transport.listAccounts(workspace.id, workspace.accountingRegime) : Promise.resolve(null),
-        wantVat01 && transport.getVatDeclaration01 ? transport.getVatDeclaration01(workspace.id, range) : Promise.resolve(null)
+        wantVat01 && transport.getVatDeclaration01 ? transport.getVatDeclaration01(workspace.id, range) : Promise.resolve(null),
+        wantHkd01 && transport.getHkdDeclaration01Cnkd
+          ? transport.getHkdDeclaration01Cnkd(workspace.id, { ...range, primarySector: hkdSector })
+          : Promise.resolve(null)
       ])
       if (je) setEntries(je as unknown as JournalEntryItem[])
       if (tb) setTrialRows(tb)
@@ -367,6 +380,10 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
         setVatAdjust37Input(vat01.ct37AdjustDecreaseVnd ?? 0)
         setVatAdjust38Input(vat01.ct38AdjustIncreaseVnd ?? 0)
         setVatExcludeNonCash(Boolean(vat01.autoExcludeNonCashFromCt25))
+      }
+      if (hkd01) {
+        setHkdReport(hkd01)
+        setHkdExemptInput(hkd01.annualExemptThresholdVnd)
       }
       if (accs) setAccounts(accs.map((a) => ({ code: String(a.code ?? ""), name: String(a.name ?? "") })))
       if (bk) {
@@ -380,7 +397,7 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
         }
       }
     },
-    [workspace.id, workspace.accountingRegime, range, transport, tab, accounts.length]
+    [workspace.id, workspace.accountingRegime, range, transport, tab, accounts.length, hkdSector]
   )
 
   useEffect(() => {
@@ -403,6 +420,68 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
       onToast("Đã cập nhật tham số Tờ khai 01/GTGT ([22], [25], [37], [38]).", "ok")
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Không thể cập nhật tham số 01/GTGT", "err")
+    }
+  }
+
+  const handleExportHkd01Xml = async () => {
+    if (!transport.exportHtkk01CnkdXml) return
+    try {
+      const res = await transport.exportHtkk01CnkdXml(workspace.id, {
+        ...range,
+        primarySector: hkdSector,
+        annualExemptThresholdVnd: Math.max(0, Math.round(hkdExemptInput || 0))
+      })
+      if (!res.canceled && res.savedPath) {
+        onToast(`Đã xuất Tờ khai 01/CNKD XML (HTKK 5.x): ${res.savedPath}`, "ok")
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi xuất XML 01/CNKD", "err")
+    }
+  }
+
+  const handleSaveHkdOptions = async (overrideSector?: HkdTaxSectorCode) => {
+    if (!transport.getHkdDeclaration01Cnkd) return
+    try {
+      const updated = await transport.getHkdDeclaration01Cnkd(workspace.id, {
+        ...range,
+        primarySector: overrideSector ?? hkdSector,
+        annualExemptThresholdVnd: Math.max(0, Math.round(hkdExemptInput || 0))
+      })
+      setHkdReport(updated)
+      onToast("Đã cập nhật Tờ khai Hộ kinh doanh 01/CNKD.", "ok")
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không thể cập nhật 01/CNKD", "err")
+    }
+  }
+
+  const handleAutoConfirmBankMatches = async () => {
+    if (!transport.autoConfirmHighConfidenceBankMatches) return
+    try {
+      const res = await transport.autoConfirmHighConfidenceBankMatches(workspace.id, 0.85)
+      if (res.confirmed === 0) {
+        onToast("Không có dòng gợi ý độ tin cậy ≥ 85% cần xác nhận tự động.", "warn")
+      } else {
+        onRefreshCounts?.()
+        onToast(
+          `Đã tự động khớp ${res.confirmed} dòng sao kê độ tin cậy ≥ 85%${res.skippedLocked > 0 ? ` (bỏ qua ${res.skippedLocked} dòng đã khóa sổ)` : ""}.`,
+          "ok"
+        )
+        loadAll()
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi tự động khớp sao kê", "err")
+    }
+  }
+
+  const handleExportBankReconcile = async () => {
+    if (!transport.exportBankReconciliationExcel) return
+    try {
+      const res = await transport.exportBankReconciliationExcel(workspace.id)
+      if (!res.canceled && res.savedPath) {
+        onToast(`Đã xuất Biên bản đối chiếu sao kê: ${res.savedPath}`, "ok")
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi xuất Biên bản đối chiếu sao kê", "err")
     }
   }
 
@@ -747,7 +826,8 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
               { id: "trial_balance", label: "Cân đối Tài khoản" },
               { id: "statements", label: "BCTC (B01/B02-DN)" },
               { id: "vat", label: "Tờ khai 01/GTGT" },
-              { id: "hkd", label: "Sổ HKD 2026" },
+              { id: "cit", label: "Quyết toán 03/TNDN" },
+              { id: "hkd", label: "01/CNKD & HKD" },
               { id: "bank", label: "Đối chiếu Sao kê" },
               { id: "aging", label: "Công nợ AR/AP" },
               { id: "assets", label: "TSCĐ & CCDC" }
@@ -822,10 +902,32 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
               </>
             )}
             {tab === "bank" && (
-              <button type="button" onClick={() => void handleExportCashBankBook("bank_s08")} className="gb" title="Xuất Sổ Tiền gửi Ngân hàng Mẫu S08-DN (TK 112)">
-                <Download size={13} />
-                <span>Sổ NH S08</span>
-              </button>
+              <>
+                {bankRows.some((b) => b.matchStatus === "suggested" && (b.matchConfidence ?? 0) >= 0.85) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleAutoConfirmBankMatches()}
+                    className="gb hl"
+                    title="Tự động xác nhận tất cả dòng sao kê có độ tin cậy ≥ 85%"
+                  >
+                    <Sparkles size={13} />
+                    <span>Tự động khớp ≥85%</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleExportBankReconcile()}
+                  className="gb"
+                  title="Xuất Biên bản đối chiếu sao kê ngân hàng Excel"
+                >
+                  <Download size={13} />
+                  <span>Xuất Đối chiếu</span>
+                </button>
+                <button type="button" onClick={() => void handleExportCashBankBook("bank_s08")} className="gb" title="Xuất Sổ Tiền gửi Ngân hàng Mẫu S08-DN (TK 112)">
+                  <Download size={13} />
+                  <span>Sổ NH S08</span>
+                </button>
+              </>
             )}
             {tab === "vat" && (
               <>
@@ -839,18 +941,31 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
                 </button>
               </>
             )}
-            {tab === "hkd" && transport.exportHkdBookExcel && (
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await transport.exportHkdBookExcel!(workspace.id, hkdSector, range)
-                  if (!res.canceled && res.savedPath) onToast(`Đã xuất Sổ S1/S2-HKD: ${res.savedPath}`, "ok")
-                }}
-                className="pb"
-              >
-                <Download size={13} />
-                <span>Xuất Sổ S1/S2-HKD</span>
-              </button>
+            {tab === "hkd" && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleExportHkd01Xml()}
+                  className="gb hl"
+                  title="Xuất tệp XML Tờ khai 01/CNKD nạp HTKK"
+                >
+                  <Download size={13} />
+                  <span>XML 01/CNKD (HTKK)</span>
+                </button>
+                {transport.exportHkdBookExcel && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await transport.exportHkdBookExcel!(workspace.id, hkdSector, range)
+                      if (!res.canceled && res.savedPath) onToast(`Đã xuất Sổ S1/S2 & 01/CNKD: ${res.savedPath}`, "ok")
+                    }}
+                    className="pb"
+                  >
+                    <Download size={13} />
+                    <span>Xuất Sổ S1/S2 & 01/CNKD</span>
+                  </button>
+                )}
+              </>
             )}
             <button
               type="button"
@@ -1029,6 +1144,10 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
             }}
             onToast={onToast}
           />
+        )}
+
+        {tab === "cit" && (
+          <CitDeclarationTab workspace={workspace} range={range} onToast={onToast} />
         )}
 
         {tab === "vat" && (
@@ -1275,47 +1394,181 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
           <div className="flex-1 overflow-y-auto space-y-4">
             <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <div className="text-[13px] font-semibold text-[var(--text)]">Ngành nghề tính thuế Khoán / Kê khai (TT 40)</div>
+                <div className="text-[13px] font-semibold text-[var(--text)]">
+                  Tờ khai Thuế Hộ kinh doanh Mẫu 01/CNKD & Lộ trình Bỏ thuế khoán 2026 (TT 40 · TT 88 · NĐ 70)
+                </div>
                 <div className="text-[11.5px] text-[var(--muted)]">
-                  Tài khoản S1 áp dụng: <span className="font-mono text-[var(--cyan)]">{activeSector.accountCode}</span>
+                  Ngành chính: <span className="font-mono text-[var(--cyan)]">{activeSector.accountCode}</span>
+                  {hkdReport && ` · Kỳ ${hkdReport.periodLabel} (${hkdReport.periodFromDmy} – ${hkdReport.periodToDmy})`}
                 </div>
               </div>
-              <select
-                value={hkdSector}
-                onChange={(e) => {
-                  const code = e.target.value as HkdTaxSectorCode
-                  setHkdSector(code)
-                  saveHkdSector(code)
-                }}
-                className="h-9 px-3 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] text-[12.5px] max-w-[420px]"
-              >
-                {HKD_TAX_SECTORS.map((sec) => (
-                  <option key={sec.code} value={sec.code} className="bg-[var(--panel-solid)]">
-                    {sec.label}
-                  </option>
-                ))}
-              </select>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={hkdSector}
+                  onChange={(e) => {
+                    const code = e.target.value as HkdTaxSectorCode
+                    setHkdSector(code)
+                    saveHkdSector(code)
+                    void handleSaveHkdOptions(code)
+                  }}
+                  className="h-8 px-2.5 rounded-[8px] bg-[var(--raised)] border border-[var(--line)] text-[12px] max-w-[330px]"
+                >
+                  {HKD_TAX_SECTORS.map((sec) => (
+                    <option key={sec.code} value={sec.code} className="bg-[var(--panel-solid)]">
+                      {sec.label}
+                    </option>
+                  ))}
+                </select>
+                <div className="flex items-center gap-1.5">
+                  <label className="text-[11px] text-[var(--muted)] whitespace-nowrap">Ngưỡng miễn thuế/năm:</label>
+                  <MoneyInput
+                    value={hkdExemptInput}
+                    onChange={setHkdExemptInput}
+                    className="h-8 w-[124px] px-2 rounded-[8px] bg-[var(--raised)] border border-[var(--line)] text-[12px] tnum"
+                  />
+                  <button type="button" onClick={() => void handleSaveHkdOptions()} className="gb h-8">
+                    Lưu
+                  </button>
+                </div>
+              </div>
             </div>
+
+            {/* 2026 Statutory Threshold Radar: 500M Exempt + 1B NĐ 70/2025 POS E-Invoice */}
+            {hkdReport && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <span className="font-semibold text-[var(--text)] flex items-center gap-1.5">
+                      <ShieldCheck size={14} className={hkdReport.belowExemptThreshold ? "text-[var(--green)]" : "text-[var(--amber)]"} />
+                      <span>Ngưỡng Doanh thu miễn thuế GTGT/TNCN ({formatMoney(hkdReport.annualExemptThresholdVnd)}/năm)</span>
+                    </span>
+                    <span className={`tag tnum ${hkdReport.belowExemptThreshold ? "tag-ok" : "tag-warn"}`}>
+                      {hkdReport.exemptProgressPct}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-[var(--track)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        width: `${Math.min(100, hkdReport.exemptProgressPct)}%`,
+                        backgroundColor: hkdReport.belowExemptThreshold ? "var(--green)" : "var(--amber)"
+                      }}
+                    />
+                  </div>
+                  <div className="text-[11px] text-[var(--muted)] tnum">
+                    Doanh thu lũy kế năm {hkdReport.year}: <strong className="text-[var(--text)]">{formatMoney(hkdReport.ytdRevenueVnd)}</strong> ·{" "}
+                    {hkdReport.belowExemptThreshold
+                      ? "Đang dưới ngưỡng miễn thuế năm (vẫn lưu sổ S1/S2 để theo dõi khi vượt ngưỡng)."
+                      : "Đã vượt ngưỡng miễn thuế — bắt buộc kê khai & nộp thuế theo mẫu 01/CNKD."}
+                  </div>
+                </div>
+
+                <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <span className="font-semibold text-[var(--text)] flex items-center gap-1.5">
+                      <AlertTriangle size={14} className={hkdReport.cashRegisterRequired ? "text-[var(--rose)]" : "text-[var(--cyan)]"} />
+                      <span>Ngưỡng bắt buộc HĐĐT Máy tính tiền (1 tỷ/năm — NĐ 70/2025)</span>
+                    </span>
+                    <span className={`tag tnum ${hkdReport.cashRegisterRequired ? "tag-err" : "tag-info"}`}>
+                      {hkdReport.cashRegisterProgressPct}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-[var(--track)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        width: `${Math.min(100, hkdReport.cashRegisterProgressPct)}%`,
+                        backgroundColor: hkdReport.cashRegisterRequired ? "var(--rose)" : "var(--cyan)"
+                      }}
+                    />
+                  </div>
+                  <div className="text-[11px] text-[var(--muted)] tnum">
+                    {hkdReport.cashRegisterRequired
+                      ? `BẮT BUỘC phát hành HĐĐT khởi tạo từ máy tính tiền (ký hiệu M) kết nối Tổng cục Thuế! Hiện có ${hkdReport.cashRegisterInvoiceCount} HĐ máy tính tiền.`
+                      : `Chưa chạm mốc 1 tỷ/năm · Đã ghi nhận ${hkdReport.cashRegisterInvoiceCount} HĐ máy tính tiền (ký hiệu M) trong kỳ.`}
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="sgrid sgrid-3 rounded-[14px] border border-[var(--line)] overflow-hidden">
               <div className="sgrid-cell">
-                <div className="text-[11px] text-[var(--muted)]">Tổng Doanh thu (S1-HKD)</div>
-                <div className="text-[20px] font-bold tnum mt-1 text-[var(--green)]">{formatMoney(hkdRevenue)}</div>
+                <div className="text-[11px] text-[var(--muted)]">Tổng Doanh thu kỳ (S1-HKD · [32])</div>
+                <div className="text-[20px] font-bold tnum mt-1 text-[var(--green)]">
+                  {formatMoney(hkdReport?.totalRevenueVnd ?? hkdRevenue)}
+                </div>
               </div>
               <div className="sgrid-cell">
-                <div className="text-[11px] text-[var(--muted)]">Tổng Chi phí (S2-HKD)</div>
-                <div className="text-[20px] font-bold tnum mt-1 text-[var(--rose)]">{formatMoney(hkdExpense)}</div>
+                <div className="text-[11px] text-[var(--muted)]">Tổng Chi phí kỳ (S2-HKD · 01-2/BK-HĐKD)</div>
+                <div className="text-[20px] font-bold tnum mt-1 text-[var(--rose)]">
+                  {formatMoney(hkdReport?.expenseBreakdown.totalExpenseVnd ?? hkdExpense)}
+                </div>
               </div>
               <div className="sgrid-cell">
                 <div className="text-[11px] text-[var(--muted)]">
-                  Ước tính Thuế ({activeSector.vatRatePct}% GTGT + {activeSector.pitRatePct}% TNCN)
+                  Tổng Thuế 01/CNKD (GTGT + TNCN)
                 </div>
-                <div className="text-[20px] font-bold tnum mt-1 text-[var(--amber)]">{formatMoney(hkdVatTax + hkdPitTax)}</div>
+                <div className="text-[20px] font-bold tnum mt-1 text-[var(--amber)]">
+                  {formatMoney(hkdReport?.totalTaxPayableVnd ?? hkdVatTax + hkdPitTax)}
+                </div>
                 <div className="text-[11px] text-[var(--dim)] tnum mt-0.5">
-                  GTGT {formatMoney(hkdVatTax)} · TNCN {formatMoney(hkdPitTax)}
+                  GTGT {formatMoney(hkdReport?.totalVatTaxVnd ?? hkdVatTax)} · TNCN {formatMoney(hkdReport?.totalPitTaxVnd ?? hkdPitTax)}
                 </div>
               </div>
             </div>
+
+            {/* Official 01/CNKD Multi-Sector Breakdown Table ([28]-[32]) */}
+            {hkdReport && (
+              <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-[var(--line)] bg-[var(--raised)] flex items-center justify-between text-[12px] font-semibold">
+                  <span>Bảng tính Tờ khai Mẫu 01/CNKD theo 4 nhóm ngành nghề (TT 40/2021)</span>
+                  <span className="text-[11px] font-normal text-[var(--muted)]">Tự tách nhiều ngành nếu định khoản S1-DT-*</span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-[12px]">
+                    <thead className="bg-[var(--sheet-bg)] border-b border-[var(--line)] text-[10.5px] uppercase text-[var(--muted)]">
+                      <tr>
+                        <th className="py-2 px-3">Mã</th>
+                        <th className="py-2 px-3">Nhóm ngành nghề</th>
+                        <th className="py-2 px-3 text-right">Doanh thu (VND)</th>
+                        <th className="py-2 px-3 text-right">GTGT (%)</th>
+                        <th className="py-2 px-3 text-right">Thuế GTGT</th>
+                        <th className="py-2 px-3 text-right">TNCN (%)</th>
+                        <th className="py-2 px-3 text-right">Thuế TNCN</th>
+                        <th className="py-2 px-3 text-right">Tổng thuế</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--line)]">
+                      {hkdReport.sectors.map((sec) => (
+                        <tr key={sec.sectorCode} className="hover:bg-[var(--hover)]">
+                          <td className="py-2 px-3 font-mono text-[var(--cyan)] tnum">{sec.boxCode}</td>
+                          <td className="py-2 px-3">
+                            <span className="font-medium">{sec.label}</span>
+                            <span className="ml-2 font-mono text-[10.5px] text-[var(--dim)]">{sec.accountCode}</span>
+                          </td>
+                          <td className="py-2 px-3 text-right tnum">{formatMoney(sec.revenueVnd)}</td>
+                          <td className="py-2 px-3 text-right tnum text-[var(--muted)]">{sec.vatRatePct}%</td>
+                          <td className="py-2 px-3 text-right tnum text-[var(--amber)]">{formatMoney(sec.vatTaxVnd)}</td>
+                          <td className="py-2 px-3 text-right tnum text-[var(--muted)]">{sec.pitRatePct}%</td>
+                          <td className="py-2 px-3 text-right tnum text-[var(--amber)]">{formatMoney(sec.pitTaxVnd)}</td>
+                          <td className="py-2 px-3 text-right tnum font-semibold">{formatMoney(sec.totalTaxVnd)}</td>
+                        </tr>
+                      ))}
+                      <tr className="bg-[var(--sel)] font-bold">
+                        <td className="py-2 px-3 font-mono text-[var(--cyan)]">[32]</td>
+                        <td className="py-2 px-3">TỔNG CỘNG TỜ KHAI 01/CNKD</td>
+                        <td className="py-2 px-3 text-right tnum text-[var(--green)]">{formatMoney(hkdReport.totalRevenueVnd)}</td>
+                        <td className="py-2 px-3" />
+                        <td className="py-2 px-3 text-right tnum text-[var(--amber)]">{formatMoney(hkdReport.totalVatTaxVnd)}</td>
+                        <td className="py-2 px-3" />
+                        <td className="py-2 px-3 text-right tnum text-[var(--amber)]">{formatMoney(hkdReport.totalPitTaxVnd)}</td>
+                        <td className="py-2 px-3 text-right tnum text-[var(--rose)]">{formatMoney(hkdReport.totalTaxPayableVnd)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {/* Detailed S1-HKD & S2-HKD Tables */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1607,10 +1860,35 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
                       </div>
                     ) : (
                       <div className="p-3 rounded-[11px] border border-[var(--line)] bg-[var(--raised)] space-y-2.5 shrink-0">
-                        <div className="text-[11.5px] font-semibold text-[var(--text)] flex items-center gap-1.5">
-                          <Landmark size={13} className="text-[var(--cyan)]" />
-                          <span>Không có hóa đơn? Hạch toán nhanh giao dịch ngân hàng</span>
+                        <div className="text-[11.5px] font-semibold text-[var(--text)] flex items-center justify-between gap-1.5">
+                          <span className="flex items-center gap-1.5">
+                            <Landmark size={13} className="text-[var(--cyan)]" />
+                            <span>Không có hóa đơn? Hạch toán nhanh giao dịch ngân hàng</span>
+                          </span>
+                          {selectedStmt.intent && selectedStmt.intent.kind !== "other" && (
+                            <span className="tag tag-info text-[10px]">Gợi ý: {selectedStmt.intent.label}</span>
+                          )}
                         </div>
+                        {selectedStmt.intent &&
+                          (selectedStmt.intent.kind === "tax_payment" || selectedStmt.intent.kind === "payroll") &&
+                          selectedStmt.intent.suggestedCounterAccount && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleQuickPostBank(
+                                  selectedStmt.id,
+                                  "custom",
+                                  selectedStmt.intent!.suggestedCounterAccount
+                                )
+                              }
+                              className="pb w-full justify-center"
+                            >
+                              <Sparkles size={12.5} />
+                              <span>
+                                Hạch toán tự động: {selectedStmt.intent.label} (TK {selectedStmt.intent.suggestedCounterAccount})
+                              </span>
+                            </button>
+                          )}
                         <div className="flex flex-wrap gap-2">
                           {selectedStmt.debitAmount > 0 ? (
                             <button

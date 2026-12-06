@@ -94,6 +94,14 @@ docker compose up -d --build
 Phát hành theo giấy phép **MIT** ([LICENSE](LICENSE)). Xem [NOTICE](NOTICE) để biết chi tiết ghi nhận dự án gốc `vas3k/TaxHacker` và các chuẩn dữ liệu hóa đơn điện tử Việt Nam.
 
 
+## Nâng cấp 0.3.0
+
+- **Quyết toán Thuế TNDN Mẫu `03/TNDN` & Xuất XML HTKK 5.x (`maTKhai=892`):** Tự động lấy Lợi nhuận kế toán trước thuế `[A1]` từ `B02-DN [50]`, tự bóc tách danh sách **Chi phí không được trừ `[B4]`** (tiền mặt vượt ngưỡng 5tr/20tr, danh mục không được trừ, MST rủi ro, lỗi tuân thủ), hỗ trợ thuế suất 20% / 17% / 15% (Luật Thuế TNDN 67/2025), chuyển lỗ `[C3a]`, kiểm tra **quy tắc tạm nộp 80% 4 quý (NĐ 91/2022)**, xuất XML `03_TNDN_*.xml` và Excel 2 sheet (`03/TNDN` + `Bảng kê B4`).
+- **Tờ khai Hộ kinh doanh `01/CNKD` & Lộ trình Bỏ thuế khoán 2026:** Tính đầy đủ chỉ tiêu `[28]`–`[32]` theo 4 nhóm ngành nghề (TT 40/2021, tự tách nhiều ngành từ sổ `S1-DT-*`), tổng hợp **Phụ lục chi phí `01-2/BK-HĐKD`**, thanh theo dõi trực quan **Ngưỡng miễn thuế 500 triệu/năm** và **Ngưỡng bắt buộc HĐĐT Máy tính tiền 1 tỷ/năm (NĐ 70/2025)**, xuất **XML `01/CNKD` (`maTKhai=473`)** và sổ Excel 3 sheet (`S1-HKD` + `S2-HKD` + `01/CNKD`).
+- **Đối chiếu 3 bên Cổng HĐĐT Tổng cục Thuế ↔ Sổ cái (Online & Offline):** Đối chiếu trực tiếp danh sách truy vấn từ `hoadondientu.gdt.gov.vn` hoặc nạp tệp Excel/CSV xuất từ Cổng Thuế để phát hiện ngay hóa đơn thiếu trên sổ, hóa đơn không tồn tại trên GDT, lệch tiền/VAT và hóa đơn đã bị hủy/thay thế/điều chỉnh (`tthai=4/5/6`), xuất báo cáo chênh lệch Excel.
+- **Đối chiếu Sao kê thông minh & Kiểm toán Thuế chuyên sâu:** Nhận diện thanh toán gộp 1-N (1 lệnh chuyển khoản cho nhiều hóa đơn cùng NCC), phân loại nhanh phí NH/lãi tiền gửi/nộp thuế NSNN/chi lương, nút **Tự động khớp ≥85%** một chạm (tôn trọng khóa sổ), xuất Biên bản đối chiếu sao kê Excel, cùng 3 quy tắc kiểm toán mới: phát hiện **tách hóa đơn tiền mặt cùng ngày vượt ngưỡng** (Điều 26 NĐ 181/2025), lệch thuế suất GTGT và ngày chứng từ tương lai.
+- **MCP v0.3.0 (20 tools, 9 resources, 6 prompts) + AI Copilot:** Bổ sung `ttax_get_cit_declaration_03`, `ttax_get_hkd_declaration_01_cnkd`, tích hợp vào T-Tax AI Copilot với đầy đủ Desktop IPC & Web HTTP parity.
+
 ## Nâng cấp 0.2.0
 
 - **Trọn bộ Báo cáo Tài chính chuẩn VAS (`B02-DN`, `B01-DN` & `B03-DN` phương pháp trực tiếp):** Tự động lập Báo cáo Kết quả Kinh doanh, Bảng Cân đối Kế toán và Báo cáo Lưu chuyển Tiền tệ trực tiếp (TT 99/2025, TT 200, TT 133, HKD 2026) kèm so sánh Kỳ này vs Kỳ trước (`% Biến động`), đối chiếu Tiền cuối kỳ B03-DN khớp tuyệt đối với B01-DN `[110]`, kiểm chứng cân đối `Tài sản = Nguồn vốn` và xuất Excel 4 sheet (`B02-DN` + `B01-DN` + `B03-DN` + `CĐTK`).

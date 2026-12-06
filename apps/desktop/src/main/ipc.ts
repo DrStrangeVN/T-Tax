@@ -512,6 +512,67 @@ export function registerIpcHandlers(params: {
         params.onCountsChanged()
         return tx
       }
+      case "autoConfirmHighConfidenceBankMatches": {
+        const res = service.autoConfirmHighConfidenceBankMatches(args[0] as string, args[1] as number | undefined)
+        params.onCountsChanged()
+        return res
+      }
+      case "exportBankReconciliationExcel": {
+        const res = await service.exportBankReconciliationExcel(args[0] as string)
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename)),
+          filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
+      case "getCitDeclaration03":
+        return service.getCitDeclaration03(args[0] as string, args[1] as never)
+      case "exportHtkk03TndnXml": {
+        const res = service.exportHtkk03TndnXml(args[0] as string, args[1] as never)
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename)),
+          filters: [{ name: "HTKK XML", extensions: ["xml"] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
+      case "exportCitDeclaration03Excel": {
+        const res = await service.exportCitDeclaration03Excel(args[0] as string, args[1] as never)
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename)),
+          filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
+      case "getHkdDeclaration01Cnkd":
+        return service.getHkdDeclaration01Cnkd(args[0] as string, args[1] as never)
+      case "exportHtkk01CnkdXml": {
+        const res = service.exportHtkk01CnkdXml(args[0] as string, args[1] as never)
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename)),
+          filters: [{ name: "HTKK XML", extensions: ["xml"] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
+      case "reconcileGdtInvoices":
+        return service.reconcileGdtInvoices(args[0] as string, args[1] as never)
+      case "exportGdtReconciliationExcel": {
+        const res = await service.exportGdtReconciliationExcel(args[0] as string, args[1] as never)
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename)),
+          filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
 
       case "getAppData": {
         if (["llm_providers", "mcp_host"].includes(String(args[1]))) throw new Error("Use the dedicated settings API for secrets.")

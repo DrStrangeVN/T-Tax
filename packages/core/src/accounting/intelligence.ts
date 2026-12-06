@@ -23,6 +23,7 @@ export interface AuditTxInput {
   totalAmount: number
   convertedTotalVnd?: number | null
   currencyCode?: string | null
+  vatRateCode?: string | null
   invoiceSymbol?: string | null
   invoiceNumber?: string | null
   categoryCode?: string | null
@@ -163,9 +164,11 @@ export function runLedgerTaxAudit(params: {
     }
   }
 
-  // 3. Per-transaction Vietnam tax rules: Non-cash threshold, arithmetic mismatch, MST risk, missing MST
+  // 3. Per-transaction Vietnam tax rules: Non-cash threshold, same-day split cash, VAT rate check, future date, arithmetic mismatch, MST risk, missing MST
   const vendorAmounts = new Map<string, AuditTxInput[]>()
   const vendorCategories = new Map<string, Map<string, AuditTxInput[]>>()
+  const sameDayCashBuckets = new Map<string, AuditTxInput[]>()
+  const tomorrowIso = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)
 
   for (const tx of txs) {
     const vnd = txVnd(tx)
@@ -173,23 +176,76 @@ export function runLedgerTaxAudit(params: {
     // Luật Thuế GTGT 48/2024/QH15 hiệu lực từ 01/07/2025: ngưỡng chứng từ thanh toán không dùng tiền mặt 5.000.000 đ (trước đó 20.000.000 đ)
     const threshold = resolveNonCashThresholdVnd(issued, params.nonCashThresholdVnd)
 
-    if (tx.direction === "input" && vnd >= threshold && isCashPayment(tx.paymentMethod)) {
-      const vatRisk = Math.round(Number(tx.vatAmount ?? 0))
-      const citRisk = Math.round(Number(tx.preTaxAmount ?? 0) * 0.2)
+    if (issued && isValidDocumentDate(issued) && issued > tomorrowIso) {
       anomalies.push({
-        id: `cash-${tx.id}`,
-        code: "NON_CASH_THRESHOLD_VIOLATION",
-        severity: "critical",
-        title: `Thanh toán tiền mặt vượt ngưỡng ${threshold.toLocaleString("vi-VN")} đ`,
-        description: `HĐ ${tx.invoiceNumber || tx.name || tx.id} (${tx.merchant || "NCC"}) trị giá ${vnd.toLocaleString("vi-VN")} đ ghi nhận hình thức "${tx.paymentMethod}". Theo Luật GTGT 48/2024/QH15 & NĐ 181/2025, ngưỡng khấu trừ VAT theo ngày chứng từ này là ${threshold.toLocaleString("vi-VN")} đ. Kiểm tra các trường hợp thanh toán đặc thù và hồ sơ trước khi kết luận.${isValidDocumentDate(issued) ? "" : " Ngày chứng từ thiếu/không hợp lệ; tạm dùng ngưỡng bảo thủ để rà soát, cần xác minh ngày gốc."}`,
-        recommendation: "Kiểm tra lại ủy nhiệm chi ngân hàng; nếu thực tế đã chuyển khoản hãy cập nhật hình thức thanh toán và gắn khớp sao kê.",
+        id: `future-date-${tx.id}`,
+        code: "FUTURE_DOCUMENT_DATE",
+        severity: "high",
+        title: `Ngày chứng từ nằm trong tương lai (${issued})`,
+        description: `HĐ ${tx.invoiceNumber || tx.name || tx.id} (${tx.merchant || "Đối tác"}) ghi ngày lập ${issued} vượt quá ngày hiện tại. Cần kiểm tra lỗi nhập liệu hoặc sai múi giờ trước khi kê khai.`,
+        recommendation: "Kiểm tra lại ngày lập trên bản thể hiện hóa đơn gốc và điều chỉnh cho đúng kỳ kê khai.",
         transactionIds: [tx.id],
         merchant: tx.merchant ?? undefined,
         merchantTaxCode: tx.merchantTaxCode ?? undefined,
-        vatAtRiskVnd: vatRisk,
-        citAtRiskVnd: citRisk,
+        vatAtRiskVnd: tx.direction === "input" ? Math.round(Number(tx.vatAmount ?? 0)) : 0,
+        citAtRiskVnd: 0,
         amountVnd: vnd
       })
+    }
+
+    if (tx.direction === "input" && isCashPayment(tx.paymentMethod)) {
+      if (vnd >= threshold) {
+        const vatRisk = Math.round(Number(tx.vatAmount ?? 0))
+        const citRisk = Math.round(Number(tx.preTaxAmount ?? 0) * 0.2)
+        anomalies.push({
+          id: `cash-${tx.id}`,
+          code: "NON_CASH_THRESHOLD_VIOLATION",
+          severity: "critical",
+          title: `Thanh toán tiền mặt vượt ngưỡng ${threshold.toLocaleString("vi-VN")} đ`,
+          description: `HĐ ${tx.invoiceNumber || tx.name || tx.id} (${tx.merchant || "NCC"}) trị giá ${vnd.toLocaleString("vi-VN")} đ ghi nhận hình thức "${tx.paymentMethod}". Theo Luật GTGT 48/2024/QH15 & NĐ 181/2025, ngưỡng khấu trừ VAT theo ngày chứng từ này là ${threshold.toLocaleString("vi-VN")} đ. Kiểm tra các trường hợp thanh toán đặc thù và hồ sơ trước khi kết luận.${isValidDocumentDate(issued) ? "" : " Ngày chứng từ thiếu/không hợp lệ; tạm dùng ngưỡng bảo thủ để rà soát, cần xác minh ngày gốc."}`,
+          recommendation: "Kiểm tra lại ủy nhiệm chi ngân hàng; nếu thực tế đã chuyển khoản hãy cập nhật hình thức thanh toán và gắn khớp sao kê.",
+          transactionIds: [tx.id],
+          merchant: tx.merchant ?? undefined,
+          merchantTaxCode: tx.merchantTaxCode ?? undefined,
+          vatAtRiskVnd: vatRisk,
+          citAtRiskVnd: citRisk,
+          amountVnd: vnd
+        })
+      } else if (vnd > 0 && isValidDocumentDate(issued)) {
+        const vKey = (tx.merchantTaxCode ?? "").trim() || normText(tx.merchant)
+        if (vKey) {
+          const dayKey = `${issued}|${vKey}`
+          const arr = sameDayCashBuckets.get(dayKey) ?? []
+          arr.push(tx)
+          sameDayCashBuckets.set(dayKey, arr)
+        }
+      }
+    }
+
+    // VAT rate vs pre-tax arithmetic consistency check
+    if ((tx.currencyCode === "VND" || !tx.currencyCode) && tx.preTaxAmount > 0 && tx.vatRateCode) {
+      const rateMatch = String(tx.vatRateCode).trim().match(/^(5|8|10)%?$/)
+      if (rateMatch) {
+        const expectedVat = Math.round((tx.preTaxAmount * Number(rateMatch[1])) / 100)
+        const vatDiff = Math.abs(Math.round(tx.vatAmount) - expectedVat)
+        const tol = Math.max(500, Math.round(tx.preTaxAmount * 0.005))
+        if (vatDiff > tol) {
+          anomalies.push({
+            id: `vat-rate-${tx.id}`,
+            code: "VAT_RATE_ARITHMETIC_MISMATCH",
+            severity: "medium",
+            title: `Tiền thuế GTGT lệch so với thuế suất ${rateMatch[1]}% (${vatDiff.toLocaleString("vi-VN")} đ)`,
+            description: `HĐ ${tx.invoiceNumber || tx.name || tx.id}: Tiền trước thuế ${tx.preTaxAmount.toLocaleString("vi-VN")} đ × ${rateMatch[1]}% ≈ ${expectedVat.toLocaleString("vi-VN")} đ nhưng đang ghi VAT ${Math.round(tx.vatAmount).toLocaleString("vi-VN")} đ.`,
+            recommendation: "Kiểm tra xem hóa đơn có nhiều dòng thuế suất khác nhau (0%/8%/10%/KCT) hay bị nhập sai thuế suất.",
+            transactionIds: [tx.id],
+            merchant: tx.merchant ?? undefined,
+            merchantTaxCode: tx.merchantTaxCode ?? undefined,
+            vatAtRiskVnd: tx.direction === "input" ? vatDiff : 0,
+            citAtRiskVnd: 0,
+            amountVnd: vnd
+          })
+        }
+      }
     }
 
     // Arithmetic check
@@ -294,6 +350,33 @@ export function runLedgerTaxAudit(params: {
         cMap.set(tx.categoryCode, cArr)
         vendorCategories.set(vendorKey, cMap)
       }
+    }
+  }
+
+  // 3b. Same-day split cash invoice violation (Điều 26 NĐ 181/2025: multiple purchases from same vendor on same day >= 5M/20M)
+  for (const [, bucket] of sameDayCashBuckets) {
+    if (bucket.length < 2) continue
+    const sample = bucket[0]!
+    const issued = sample.issuedAt ?? ""
+    const threshold = resolveNonCashThresholdVnd(issued, params.nonCashThresholdVnd)
+    const combinedTotal = bucket.reduce((s, t) => s + txVnd(t), 0)
+    if (combinedTotal >= threshold) {
+      const vatRisk = bucket.reduce((s, t) => s + Math.round(Number(t.vatAmount ?? 0)), 0)
+      const citRisk = Math.round(bucket.reduce((s, t) => s + Math.round(Number(t.preTaxAmount ?? 0)), 0) * 0.2)
+      anomalies.push({
+        id: `split-cash-${issued}-${sample.id}`,
+        code: "SAME_DAY_SPLIT_CASH_VIOLATION",
+        severity: "critical",
+        title: `Tách hóa đơn tiền mặt cùng ngày vượt ngưỡng ${threshold.toLocaleString("vi-VN")} đ (${bucket.length} HĐ)`,
+        description: `Phát hiện ${bucket.length} hóa đơn mua hàng tiền mặt cùng nhà cung cấp "${sample.merchant || sample.merchantTaxCode}" trong ngày ${issued} có tổng cộng ${combinedTotal.toLocaleString("vi-VN")} đ ≥ ${threshold.toLocaleString("vi-VN")} đ. Theo Điều 26 NĐ 181/2025/NĐ-CP, mua hàng nhiều lần cùng ngày cùng 1 NCC từ ngưỡng trở lên bắt buộc phải có chứng từ thanh toán không dùng tiền mặt.`,
+        recommendation: "Bổ sung chứng từ chuyển khoản ngân hàng hoặc loại thuế GTGT & chi phí tương ứng khỏi chỉ tiêu khấu trừ [25] và chi phí được trừ TNDN.",
+        transactionIds: bucket.map((t) => t.id),
+        merchant: sample.merchant ?? undefined,
+        merchantTaxCode: sample.merchantTaxCode ?? undefined,
+        vatAtRiskVnd: vatRisk,
+        citAtRiskVnd: citRisk,
+        amountVnd: combinedTotal
+      })
     }
   }
 

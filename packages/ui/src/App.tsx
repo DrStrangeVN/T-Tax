@@ -83,7 +83,7 @@ export function TTaxApp() {
   const [txInspectorOpen, setTxInspectorOpen] = useState(false)
   const [focusTxId, setFocusTxId] = useState<string | null>(null)
   const [accountingTabPreset, setAccountingTabPreset] = useState<
-    "journal" | "trial_balance" | "statements" | "vat" | "hkd" | "bank" | "aging" | "assets" | undefined
+    "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "bank" | "aging" | "assets" | undefined
   >(undefined)
   const [copilotTabPreset, setCopilotTabPreset] = useState<"chat" | "audit" | "forecast" | "mcp">("chat")
   const [accountingNewModalSignal, setAccountingNewModalSignal] = useState(0)

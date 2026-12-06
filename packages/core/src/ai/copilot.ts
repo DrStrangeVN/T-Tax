@@ -9,10 +9,12 @@ import type {
   AiCopilotToolTrace,
   ArApAgingReport,
   CashflowAnalytics,
+  CitDeclaration03Report,
   CopilotAttachmentInput,
   CopilotExtractedBillDraft,
   FinancialStatementsReport,
   FixedAssetDTO,
+  HkdDeclaration01CnkdReport,
   LLMProviderConfig,
   LLMProviderType,
   TaxAuditReport,
@@ -40,6 +42,8 @@ export interface CopilotToolBackend {
   listCounterparties: () => Promise<Array<Record<string, unknown>>>
   getFinancialStatements?: (dateFrom?: string, dateTo?: string) => Promise<FinancialStatementsReport>
   getVatDeclaration01?: (dateFrom?: string, dateTo?: string) => Promise<VatDeclaration01Report>
+  getCitDeclaration03?: (dateFrom?: string, dateTo?: string) => Promise<CitDeclaration03Report>
+  getHkdDeclaration01Cnkd?: (dateFrom?: string, dateTo?: string) => Promise<HkdDeclaration01CnkdReport>
   analyzeAttachment?: (
     att: CopilotAttachmentInput,
     preferredProvider?: LLMProviderType,
@@ -388,7 +392,9 @@ export async function runTTaxCopilot(params: {
     const wantComprehensive =
       /tong hop|bao cao|toan dien|de xuat|khuyen nghi|toi uu|ke hoach|danh gia|hieu qua|tinh hinh|phan tich|tat ca/.test(qNorm)
     const wantAudit = wantComprehensive || /rui ro|kiem toan|bat thuong|trung|tien mat|canh bao|audit|loi|sai sot/.test(qNorm)
-    const wantCashflow = wantComprehensive || /dong tien|du bao|runway|burn|dinh ky|forecast|chi phi lap|tndn|du kien/.test(qNorm)
+    const wantCashflow = wantComprehensive || /dong tien|du bao|runway|burn|dinh ky|forecast|chi phi lap|du kien/.test(qNorm)
+    const wantCit03 = wantComprehensive || /03\/tndn|03 tndn|quyet toan tndn|thue tndn|chi phi khong duoc tru|tam nop 80/.test(qNorm)
+    const wantHkd01 = /01\/cnkd|01 cnkd|ho kinh doanh|hkd|bo thue khoan|500 trieu|1 ty/.test(qNorm) || (wantComprehensive && params.workspace.accountingRegime === "HKD_2026")
     const wantAging = wantComprehensive || /cong no|phai thu|phai tra|qua han|tuoi no|ar|ap|nhac no/.test(qNorm)
     const wantTrial = wantComprehensive || /can doi|tai khoan|so cai|trial|but toan|1331|1121|331|131|511|642/.test(qNorm)
     const wantAssets = wantComprehensive || /tai san|tscd|ccdc|khau hao|phan bo|211|242/.test(qNorm)
@@ -437,6 +443,34 @@ export async function runTTaxCopilot(params: {
           (r) => `Tiền hiện có: ${fmtVnd(r.currentCashVnd)} · Burn: ${fmtVnd(r.averageMonthlyBurnVnd)}/tháng`
         ).then((r) => {
           snapshot.cashflowForecast = r
+        })
+      )
+    }
+    if (wantCit03 && params.backend.getCitDeclaration03) {
+      tasks.push(
+        track(
+          "ttax_get_cit_declaration_03",
+          "ttax",
+          {},
+          () => params.backend.getCitDeclaration03!(),
+          (r) => `[C10] TNDN: ${fmtVnd(r.c10TotalCitPayableVnd)} · [B4] Loại trừ: ${fmtVnd(r.b4AutoNonDeductibleExpensesVnd)}`
+        ).then((r) => {
+          snapshot.citDeclaration03 = r
+          actions.push({ label: "Mở Quyết toán 03/TNDN", kind: "open_accounting", target: "cit" })
+        })
+      )
+    }
+    if (wantHkd01 && params.backend.getHkdDeclaration01Cnkd) {
+      tasks.push(
+        track(
+          "ttax_get_hkd_declaration_01_cnkd",
+          "ttax",
+          {},
+          () => params.backend.getHkdDeclaration01Cnkd!(),
+          (r) => `DT ${fmtVnd(r.totalRevenueVnd)} · Thuế HKD: ${fmtVnd(r.totalTaxPayableVnd)}`
+        ).then((r) => {
+          snapshot.hkdDeclaration01 = r
+          actions.push({ label: "Mở Tờ khai 01/CNKD", kind: "open_accounting", target: "hkd" })
         })
       )
     }
@@ -669,6 +703,44 @@ export async function runTTaxCopilot(params: {
                 )
             })
           }
+        : {}),
+      ...(params.backend.getCitDeclaration03
+        ? {
+            ttax_get_cit_declaration_03: tool({
+              description: "Lập Tờ khai Quyết toán Thuế TNDN Mẫu 03/TNDN (A1, B4 chi phí không được trừ tự động, C10 thuế TNDN, kiểm tra 80% tạm nộp NĐ 91/2022).",
+              inputSchema: z.object({
+                dateFrom: z.string().optional().describe("Ngày bắt đầu YYYY-MM-DD"),
+                dateTo: z.string().optional().describe("Ngày kết thúc YYYY-MM-DD")
+              }),
+              execute: async ({ dateFrom, dateTo }) =>
+                track(
+                  "ttax_get_cit_declaration_03",
+                  "ttax",
+                  { dateFrom, dateTo },
+                  () => params.backend.getCitDeclaration03!(dateFrom, dateTo),
+                  (r) => `[C10] Thuế TNDN: ${fmtVnd(r.c10TotalCitPayableVnd)} · [G] Còn nộp: ${fmtVnd(r.gRemainingCitPayableVnd)}`
+                )
+            })
+          }
+        : {}),
+      ...(params.backend.getHkdDeclaration01Cnkd
+        ? {
+            ttax_get_hkd_declaration_01_cnkd: tool({
+              description: "Lập Tờ khai Thuế Hộ kinh doanh Mẫu 01/CNKD theo 4 nhóm ngành nghề TT 40/2021 kèm kiểm tra ngưỡng miễn thuế 500 triệu và HĐĐT máy tính tiền 1 tỷ (NĐ 70/2025).",
+              inputSchema: z.object({
+                dateFrom: z.string().optional(),
+                dateTo: z.string().optional()
+              }),
+              execute: async ({ dateFrom, dateTo }) =>
+                track(
+                  "ttax_get_hkd_declaration_01_cnkd",
+                  "ttax",
+                  { dateFrom, dateTo },
+                  () => params.backend.getHkdDeclaration01Cnkd!(dateFrom, dateTo),
+                  (r) => `[32] Doanh thu: ${fmtVnd(r.totalRevenueVnd)} · Tổng thuế HKD: ${fmtVnd(r.totalTaxPayableVnd)}`
+                )
+            })
+          }
         : {})
     }
 
@@ -769,17 +841,49 @@ export async function runTTaxCopilot(params: {
   const lines: string[] = []
 
   const wantExecutiveSummary = /tong hop toan dien|tom tat tai chinh|tinh hinh tai chinh/.test(q)
-  const wantFinancialStatements = !wantExecutiveSummary && /bctc|bao cao tai chinh|ket qua kinh doanh|b01|b02|b03|luu chuyen tien te|cash flow|p&l|income statement|balance sheet|can doi ke toan|bien loi nhuan/.test(q)
-  const wantVat01 = !wantExecutiveSummary && /01\/gtgt|01 gtgt|to khai gtgt|to khai thue|htkk xml|chi tieu 22|chi tieu 40|chi tieu 43/.test(q)
-  const wantAudit = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /rui ro|kiem toan|bat thuong|trung|tien mat|canh bao|audit|loi|sai sot/.test(q)
-  const wantCashflow = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /dong tien|du bao|runway|burn|dinh ky|forecast|chi phi lap|tndn|du kien/.test(q)
-  const wantAging = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /cong no|phai thu|phai tra|qua han|tuoi no|ar|ap|nhac no/.test(q)
-  const wantTrial = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /can doi|tai khoan|so cai|trial|but toan|1331|1121|331|131|511|642/.test(q)
-  const wantAssets = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /tai san|tscd|ccdc|khau hao|phan bo|211|242/.test(q)
-  const wantCounterparties = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /doi tac|nha cung cap|khach hang|mst/.test(q)
-  const wantSearch = !wantExecutiveSummary && !wantFinancialStatements && !wantVat01 && /tim |hoa don |hd |so hd|tra cuu /.test(q)
+  const wantCit03 = !wantExecutiveSummary && /03\/tndn|03 tndn|quyet toan tndn|quyet toan thue thu nhap|chi phi khong duoc tru|tam nop 80/.test(q)
+  const wantHkd01 = !wantExecutiveSummary && !wantCit03 && /01\/cnkd|01 cnkd|to khai hkd|thue ho kinh doanh|bo thue khoan/.test(q)
+  const wantFinancialStatements = !wantExecutiveSummary && !wantCit03 && !wantHkd01 && /bctc|bao cao tai chinh|ket qua kinh doanh|b01|b02|b03|luu chuyen tien te|cash flow|p&l|income statement|balance sheet|can doi ke toan|bien loi nhuan/.test(q)
+  const wantVat01 = !wantExecutiveSummary && !wantCit03 && !wantHkd01 && !wantFinancialStatements && /01\/gtgt|01 gtgt|to khai gtgt|to khai thue|htkk xml|chi tieu 22|chi tieu 40|chi tieu 43/.test(q)
+  const wantAudit = !wantExecutiveSummary && !wantCit03 && !wantHkd01 && !wantFinancialStatements && !wantVat01 && /rui ro|kiem toan|bat thuong|trung|tien mat|canh bao|audit|loi|sai sot/.test(q)
+  const wantCashflow = !wantExecutiveSummary && !wantCit03 && !wantHkd01 && !wantFinancialStatements && !wantVat01 && /dong tien|du bao|runway|burn|dinh ky|forecast|chi phi lap|tndn|du kien/.test(q)
+  const wantAging = !wantExecutiveSummary && !wantCit03 && !wantHkd01 && !wantFinancialStatements && !wantVat01 && /cong no|phai thu|phai tra|qua han|tuoi no|ar|ap|nhac no/.test(q)
+  const wantTrial = !wantExecutiveSummary && !wantCit03 && !wantHkd01 && !wantFinancialStatements && !wantVat01 && /can doi|tai khoan|so cai|trial|but toan|1331|1121|331|131|511|642/.test(q)
+  const wantAssets = !wantExecutiveSummary && !wantCit03 && !wantHkd01 && !wantFinancialStatements && !wantVat01 && /tai san|tscd|ccdc|khau hao|phan bo|211|242/.test(q)
+  const wantCounterparties = !wantExecutiveSummary && !wantCit03 && !wantHkd01 && !wantFinancialStatements && !wantVat01 && /doi tac|nha cung cap|khach hang|mst/.test(q)
+  const wantSearch = !wantExecutiveSummary && !wantCit03 && !wantHkd01 && !wantFinancialStatements && !wantVat01 && /tim |hoa don |hd |so hd|tra cuu /.test(q)
 
-  if (wantFinancialStatements && params.backend.getFinancialStatements) {
+  if (wantCit03 && params.backend.getCitDeclaration03) {
+    const cit = await track(
+      "ttax_get_cit_declaration_03",
+      "ttax",
+      {},
+      () => params.backend.getCitDeclaration03!(),
+      (r) => `[C10] TNDN: ${fmtVnd(r.c10TotalCitPayableVnd)} · [G] Còn nộp: ${fmtVnd(r.gRemainingCitPayableVnd)}`
+    )
+    lines.push(`### Tờ khai Quyết toán Thuế TNDN Mẫu 03/TNDN — ${cit.workspaceName} (${cit.periodLabel})`)
+    lines.push(`- **[A1] Lợi nhuận kế toán trước thuế:** **${fmtVnd(cit.a1AccountingProfitBeforeTaxVnd)}**`)
+    lines.push(`- **[B4] Chi phí không được trừ tự động phát hiện:** **${fmtVnd(cit.b4AutoNonDeductibleExpensesVnd)}** (${cit.nonDeductibleItems.length} chứng từ)`)
+    lines.push(`- **[C1] Thu nhập chịu thuế:** ${fmtVnd(cit.c1TaxableIncomeVnd)} · **[C3a] Chuyển lỗ:** ${fmtVnd(cit.c3aPriorLossCarryForwardVnd)} · **[C4] Thu nhập tính thuế:** **${fmtVnd(cit.c4AssessableIncomeVnd)}**`)
+    lines.push(`- **[C10] Tổng thuế TNDN phải nộp (${cit.citRatePct}%):** **${fmtVnd(cit.c10TotalCitPayableVnd)}**`)
+    lines.push(`- **[E] Đã tạm nộp 4 quý:** ${fmtVnd(cit.eProvisionalCitPaidVnd)} (${cit.provisionalRatioPct}% — ${cit.compliant80PctRule ? "Đạt quy tắc ≥80% NĐ 91/2022" : `Thiếu ${fmtVnd(cit.shortfall80PctVnd)} so với mốc 80%`})`)
+    lines.push(`- **[G] Còn phải nộp / Nộp thừa:** **${fmtVnd(cit.gRemainingCitPayableVnd)}**`)
+    actions.push({ label: "Mở Quyết toán 03/TNDN & Xuất XML HTKK", kind: "open_accounting", target: "cit" })
+  } else if (wantHkd01 && params.backend.getHkdDeclaration01Cnkd) {
+    const hkd = await track(
+      "ttax_get_hkd_declaration_01_cnkd",
+      "ttax",
+      {},
+      () => params.backend.getHkdDeclaration01Cnkd!(),
+      (r) => `[32] Doanh thu: ${fmtVnd(r.totalRevenueVnd)} · Thuế HKD: ${fmtVnd(r.totalTaxPayableVnd)}`
+    )
+    lines.push(`### Tờ khai Thuế Hộ kinh doanh Mẫu 01/CNKD — ${hkd.workspaceName} (${hkd.periodLabel})`)
+    lines.push(`- **[32] Tổng doanh thu kỳ:** **${fmtVnd(hkd.totalRevenueVnd)}** · **Lũy kế năm:** ${fmtVnd(hkd.ytdRevenueVnd)}`)
+    lines.push(`- **Thuế GTGT phải nộp:** ${fmtVnd(hkd.totalVatTaxVnd)} · **Thuế TNCN phải nộp:** ${fmtVnd(hkd.totalPitTaxVnd)} · **Tổng cộng:** **${fmtVnd(hkd.totalTaxPayableVnd)}**`)
+    lines.push(`- **Ngưỡng miễn thuế (${fmtVnd(hkd.annualExemptThresholdVnd)}):** ${hkd.exemptProgressPct}% (${hkd.belowExemptThreshold ? "Hiện dưới ngưỡng miễn thuế" : "Đã vượt ngưỡng — thuộc diện kê khai & nộp thuế"})`)
+    lines.push(`- **Ngưỡng bắt buộc HĐĐT Máy tính tiền 1 tỷ (NĐ 70/2025):** ${hkd.cashRegisterProgressPct}% (${hkd.cashRegisterRequired ? "BẮT BUỘC dùng HĐĐT máy tính tiền" : "Chưa tới ngưỡng 1 tỷ"})`)
+    actions.push({ label: "Mở Tờ khai 01/CNKD & Xuất XML HTKK", kind: "open_accounting", target: "hkd" })
+  } else if (wantFinancialStatements && params.backend.getFinancialStatements) {
     const fs = await track(
       "ttax_get_financial_statements",
       "ttax",

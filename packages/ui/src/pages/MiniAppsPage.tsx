@@ -1,11 +1,12 @@
 import { isolatePreviewHtml, svgImageSource } from "../utils/preview-security.js"
 import React, { useEffect, useState, useCallback } from "react"
-import { Mail, FilePlus2, Landmark, FileSpreadsheet, RefreshCw, Download, X, Plus, Trash2, Clock } from "lucide-react"
+import { Mail, FilePlus2, Landmark, FileSpreadsheet, RefreshCw, Download, X, Plus, Trash2, Clock, Upload, Scale, AlertTriangle, CheckCircle2 } from "lucide-react"
 import {
   EMAIL_PROVIDER_PRESETS,
   VIETNAM_BANKS,
   type GdtCaptchaChallenge,
   type GdtInvoiceSummary,
+  type GdtReconciliationReport,
   type OutgoingInvoiceTemplateData,
   type TransactionDirection,
   type WorkspaceDTO
@@ -73,6 +74,10 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
   const [gdtToken, setGdtToken] = useState("")
   const [gdtInvoices, setGdtInvoices] = useState<GdtInvoiceSummary[]>([])
   const [gdtBusy, setGdtBusy] = useState(false)
+  const [gdtReconcileReport, setGdtReconcileReport] = useState<GdtReconciliationReport | null>(null)
+  const [gdtReconcileFilter, setGdtReconcileFilter] = useState<
+    "all" | "issues" | "missing_in_ledger" | "missing_in_gdt" | "matched"
+  >("all")
 
   // Tabular Import State
   const [tabPreview, setTabPreview] = useState<{
@@ -203,6 +208,66 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
       onToast(err instanceof Error ? err.message : "Lỗi tải XML Cổng Thuế", "err")
     } finally {
       setGdtBusy(false)
+    }
+  }
+
+  const handleGdtReconcileLive = async () => {
+    if (!transport.reconcileGdtInvoices || !gdtInvoices.length) return
+    setGdtBusy(true)
+    try {
+      const dmyToIso = (dmy: string) => {
+        const m = dmy.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/)
+        return m ? `${m[3]}-${m[2]!.padStart(2, "0")}-${m[1]!.padStart(2, "0")}` : undefined
+      }
+      const rep = await transport.reconcileGdtInvoices(workspace.id, {
+        direction: gdtCreds.direction,
+        dateFrom: dmyToIso(gdtCreds.fromDateDmy),
+        dateTo: dmyToIso(gdtCreds.toDateDmy),
+        gdtInvoices
+      })
+      setGdtReconcileReport(rep)
+      onToast(
+        `Đối chiếu xong ${rep.gdtCount} HĐ Cổng Thuế ↔ ${rep.ledgerCount} HĐ Sổ cái (${rep.summary.missingInLedger} thiếu trên sổ, ${rep.summary.statusAlert} cảnh báo hủy/TT).`,
+        rep.summary.statusAlert > 0 || rep.summary.amountMismatch > 0 ? "warn" : "ok"
+      )
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi đối chiếu Cổng Thuế", "err")
+    } finally {
+      setGdtBusy(false)
+    }
+  }
+
+  const handleGdtReconcileFile = async (files: FileList | null) => {
+    const f = files?.[0]
+    if (!f || !transport.reconcileGdtInvoices) return
+    setGdtBusy(true)
+    try {
+      const p = await fileToPayload(f)
+      const rep = await transport.reconcileGdtInvoices(workspace.id, {
+        direction: gdtCreds.direction,
+        file: { filename: p.filename, base64: p.base64 }
+      })
+      setGdtReconcileReport(rep)
+      onToast(
+        `Đã đối chiếu tệp ${p.filename}: ${rep.summary.matched} khớp · ${rep.summary.missingInLedger} thiếu trên sổ · ${rep.summary.missingInGdt} không thấy trên GDT.`,
+        rep.summary.statusAlert > 0 || rep.summary.amountMismatch > 0 ? "warn" : "ok"
+      )
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không thể đối chiếu tệp Cổng Thuế", "err")
+    } finally {
+      setGdtBusy(false)
+    }
+  }
+
+  const handleExportGdtReconcile = async () => {
+    if (!gdtReconcileReport || !transport.exportGdtReconciliationExcel) return
+    try {
+      const res = await transport.exportGdtReconciliationExcel(workspace.id, gdtReconcileReport)
+      if (!res.canceled && res.savedPath) {
+        onToast(`Đã xuất Báo cáo Đối chiếu Cổng Thuế: ${res.savedPath}`, "ok")
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi xuất Báo cáo Đối chiếu GDT", "err")
     }
   }
 
@@ -642,14 +707,34 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
         )}
 
         {activeApp === "gdt" && (
-          <div className="max-w-[780px] space-y-4">
+          <div className="max-w-[980px] space-y-4">
             <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-[14px] font-semibold">Đăng nhập Cổng Hóa đơn Điện tử (hoadondientu.gdt.gov.vn)</h3>
-                <button type="button" onClick={handleLoadCaptcha} disabled={gdtBusy} className="gb">
-                  <RefreshCw size={12.5} className={gdtBusy ? "animate-spin" : ""} />
-                  <span>Tải mã CAPTCHA</span>
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[14px] font-semibold">Đồng bộ & Đối chiếu 3 bên Cổng HĐĐT Tổng cục Thuế (hoadondientu.gdt.gov.vn)</h3>
+                  <p className="text-[11.5px] text-[var(--muted)]">
+                    Đăng nhập trực tiếp bằng CAPTCHA hoặc nạp tệp Excel/CSV xuất từ Cổng Thuế để phát hiện hóa đơn thiếu, lệch tiền, bị hủy/thay thế.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="gb hl cursor-pointer" title="Đối chiếu ngoại tuyến bằng file Excel/CSV xuất từ hoadondientu.gdt.gov.vn">
+                    <Upload size={12.5} />
+                    <span>Đối chiếu từ Excel/CSV GDT</span>
+                    <input
+                      type="file"
+                      accept=".xlsx,.xls,.csv"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleGdtReconcileFile(e.target.files)
+                        e.target.value = ""
+                      }}
+                    />
+                  </label>
+                  <button type="button" onClick={handleLoadCaptcha} disabled={gdtBusy} className="gb">
+                    <RefreshCw size={12.5} className={gdtBusy ? "animate-spin" : ""} />
+                    <span>Tải mã CAPTCHA</span>
+                  </button>
+                </div>
               </div>
               <form onSubmit={handleGdtQuery} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
@@ -708,14 +793,20 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
 
             {gdtInvoices.length > 0 && (
               <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-[13px] tnum">Tìm thấy {gdtInvoices.length} hóa đơn</span>
-                  <button type="button" onClick={handleGdtDownloadAll} disabled={gdtBusy} className="pb">
-                    <Download size={13} />
-                    <span>Tải toàn bộ XML về Hộp thư</span>
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[13px] tnum">Tìm thấy {gdtInvoices.length} hóa đơn trên Cổng Thuế</span>
+                  <div className="flex items-center gap-2">
+                    <button type="button" onClick={() => void handleGdtReconcileLive()} disabled={gdtBusy} className="gb hl">
+                      <Scale size={13} />
+                      <span>Đối chiếu với Sổ T-Tax</span>
+                    </button>
+                    <button type="button" onClick={handleGdtDownloadAll} disabled={gdtBusy} className="pb">
+                      <Download size={13} />
+                      <span>Tải toàn bộ XML về Hộp thư</span>
+                    </button>
+                  </div>
                 </div>
-                <div className="max-h-[300px] overflow-auto divide-y divide-[var(--line)] text-[12px]">
+                <div className="max-h-[260px] overflow-auto divide-y divide-[var(--line)] text-[12px]">
                   {gdtInvoices.map((inv) => (
                     <div key={inv.id} className="py-2 flex items-center justify-between gap-2">
                       <div>
@@ -725,6 +816,142 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
                       <span className="font-semibold tnum">{formatMoney(inv.tgtttbso)}</span>
                     </div>
                   ))}
+                </div>
+              </div>
+            )}
+
+            {/* 3-Way Reconciliation Results Workbench */}
+            {gdtReconcileReport && (
+              <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[13.5px] font-semibold text-[var(--text)] flex items-center gap-2">
+                      <Scale size={15} className="text-[var(--cyan)]" />
+                      <span>
+                        Kết quả Đối chiếu 3 bên ({gdtReconcileReport.direction === "input" ? "HĐ Mua vào" : "HĐ Bán ra"}) —{" "}
+                        {gdtReconcileReport.gdtCount} GDT ↔ {gdtReconcileReport.ledgerCount} Sổ T-Tax
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[var(--muted)] tnum mt-0.5">
+                      VAT bỏ sót (thiếu trên sổ): <strong className="text-[var(--amber)]">{formatMoney(gdtReconcileReport.summary.missingInLedgerVatVnd)}</strong> · VAT có rủi ro (hủy/lệch/không thấy trên GDT):{" "}
+                      <strong className="text-[var(--rose)]">{formatMoney(gdtReconcileReport.summary.riskVatVnd)}</strong>
+                    </div>
+                  </div>
+                  <button type="button" onClick={() => void handleExportGdtReconcile()} className="pb">
+                    <Download size={13} />
+                    <span>Xuất Báo cáo Đối chiếu Excel</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11.5px]">
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
+                    <div className="text-[var(--muted)]">Khớp chuẩn</div>
+                    <div className="text-[16px] font-bold tnum text-[var(--green)]">{gdtReconcileReport.summary.matched}</div>
+                  </div>
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
+                    <div className="text-[var(--muted)]">Thiếu trên sổ</div>
+                    <div className="text-[16px] font-bold tnum text-[var(--amber)]">{gdtReconcileReport.summary.missingInLedger}</div>
+                  </div>
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
+                    <div className="text-[var(--muted)]">Không thấy trên GDT</div>
+                    <div className="text-[16px] font-bold tnum text-[var(--rose)]">{gdtReconcileReport.summary.missingInGdt}</div>
+                  </div>
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
+                    <div className="text-[var(--muted)]">Lệch số tiền</div>
+                    <div className="text-[16px] font-bold tnum text-[var(--amber)]">{gdtReconcileReport.summary.amountMismatch}</div>
+                  </div>
+                  <div className="rounded-[10px] border border-[var(--line)] bg-[var(--raised)] p-2.5">
+                    <div className="text-[var(--muted)]">HĐ Hủy / Thay thế</div>
+                    <div className="text-[16px] font-bold tnum text-[var(--rose)]">{gdtReconcileReport.summary.statusAlert}</div>
+                  </div>
+                </div>
+
+                <div className="seg">
+                  {[
+                    { id: "all", label: `Tất cả (${gdtReconcileReport.items.length})` },
+                    {
+                      id: "issues",
+                      label: `Chênh lệch & Cảnh báo (${gdtReconcileReport.items.filter((i) => i.status !== "matched").length})`
+                    },
+                    { id: "missing_in_ledger", label: `Thiếu trên sổ (${gdtReconcileReport.summary.missingInLedger})` },
+                    { id: "missing_in_gdt", label: `Thiếu trên GDT (${gdtReconcileReport.summary.missingInGdt})` },
+                    { id: "matched", label: `Khớp (${gdtReconcileReport.summary.matched})` }
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      className={gdtReconcileFilter === f.id ? "on" : ""}
+                      onClick={() => setGdtReconcileFilter(f.id as typeof gdtReconcileFilter)}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="max-h-[340px] overflow-auto rounded-[10px] border border-[var(--line)]">
+                  <table className="w-full text-left border-collapse text-[11.5px]">
+                    <thead className="sticky top-0 bg-[var(--sheet-bg)] border-b border-[var(--line)] text-[10px] uppercase text-[var(--muted)]">
+                      <tr>
+                        <th className="py-2 px-2.5">Kết quả</th>
+                        <th className="py-2 px-2.5">Ngày / Số HĐ</th>
+                        <th className="py-2 px-2.5">Đối tác / MST</th>
+                        <th className="py-2 px-2.5 text-right">Cổng Thuế</th>
+                        <th className="py-2 px-2.5 text-right">Sổ T-Tax</th>
+                        <th className="py-2 px-2.5">Chi tiết</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--line)]">
+                      {gdtReconcileReport.items
+                        .filter((it) => {
+                          if (gdtReconcileFilter === "all") return true
+                          if (gdtReconcileFilter === "issues") return it.status !== "matched"
+                          return it.status === gdtReconcileFilter
+                        })
+                        .map((it) => (
+                          <tr key={`${it.status}-${it.key}-${it.ledgerTransactionId ?? ""}`} className="hover:bg-[var(--hover)]">
+                            <td className="py-2 px-2.5 whitespace-nowrap">
+                              <span
+                                className={`tag ${
+                                  it.status === "matched"
+                                    ? "tag-ok"
+                                    : it.status === "status_alert" || it.status === "missing_in_gdt"
+                                      ? "tag-err"
+                                      : "tag-warn"
+                                }`}
+                              >
+                                {it.status === "matched" ? <CheckCircle2 size={10} /> : <AlertTriangle size={10} />}
+                                <span>
+                                  {it.status === "matched"
+                                    ? "Khớp"
+                                    : it.status === "status_alert"
+                                      ? it.gdtStatusLabel || "HĐ Hủy/TT"
+                                      : it.status === "amount_mismatch"
+                                        ? "Lệch tiền"
+                                        : it.status === "missing_in_ledger"
+                                          ? "Thiếu sổ"
+                                          : "Thiếu GDT"}
+                                </span>
+                              </span>
+                            </td>
+                            <td className="py-2 px-2.5 tnum whitespace-nowrap">
+                              <div className="font-mono font-semibold">{it.symbol} {it.invoiceNumber}</div>
+                              <div className="text-[10px] text-[var(--dim)]">{it.issuedDate || "—"}</div>
+                            </td>
+                            <td className="py-2 px-2.5">
+                              <div className="font-medium truncate max-w-[180px]">{it.counterpartyName}</div>
+                              <div className="text-[10px] text-[var(--dim)] tnum">{it.taxCode}</div>
+                            </td>
+                            <td className="py-2 px-2.5 text-right tnum">
+                              {it.gdtTotalVnd !== undefined ? formatMoney(it.gdtTotalVnd) : "—"}
+                            </td>
+                            <td className="py-2 px-2.5 text-right tnum">
+                              {it.ledgerTotalVnd !== undefined ? formatMoney(it.ledgerTotalVnd) : "—"}
+                            </td>
+                            <td className="py-2 px-2.5 text-[11px] text-[var(--muted)]">{it.note}</td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
                 </div>
               </div>
             )}

@@ -6,23 +6,33 @@ import {
   analyzeDocumentHybrid,
   applyColumnMapping,
   auditParsedEInvoice,
+  classifyBankRowIntent,
   computeArApAging,
   computeCashflowAnalytics,
+  computeCitDeclaration03,
   computeFinancialStatements,
+  computeHkdDeclaration01Cnkd,
   computeVatDeclaration01,
   convertAmount,
   exportAccountLedgerExcelBuffer,
   exportArApAgingExcelBuffer,
+  exportBankReconciliationExcelBuffer,
   exportBatchXmlExcelBuffer,
   exportCashBankBookExcelBuffer,
+  exportCitDeclaration03ExcelBuffer,
   exportFastBravoExcelBuffer,
   exportFinancialStatementsExcelBuffer,
+  exportGdtReconciliationExcelBuffer,
   exportGeneralJournalExcelBuffer,
   exportHkdBookExcelBuffer,
   exportHtkkExcelBuffer,
   exportMisaImportExcelBuffer,
   exportTransactionsCsvAndZip,
+  parseGdtPortalExportBuffer,
+  reconcileGdtInvoicesWithLedger,
+  renderHtkk01CnkdXml,
   renderHtkk01GtgtXml,
+  renderHtkk03TndnXml,
   extractTT78Xml,
   extractDocumentText as extractDocumentTextContent,
   getHistoricalExchangeRate,
@@ -57,7 +67,11 @@ import {
   type BatchAnalyzeProgressEvent,
   type CashJournalLineInput,
   type CashflowAnalytics,
+  type CitDeclaration03Report,
   type CopilotAttachmentInput,
+  type GdtInvoiceSummary,
+  type GdtReconciliationReport,
+  type HkdDeclaration01CnkdReport,
   type CopilotExtractedBillDraft,
   type CopilotExternalToolDef,
   type DocumentAnalysisOutcome,
@@ -2765,6 +2779,381 @@ export class TTaxService {
     }
   }
 
+  getCitDeclaration03(
+    workspaceId: string,
+    opts: {
+      dateFrom?: string
+      dateTo?: string
+      citRatePct?: number
+      priorLossCarryForwardVnd?: number
+      provisionalCitPaidVnd?: number
+      manualUpwardAdjustmentVnd?: number
+      manualDownwardAdjustmentVnd?: number
+    } = {}
+  ): CitDeclaration03Report {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const settingsMap = this.getSettings(workspaceId)
+
+    let citRatePct = opts.citRatePct
+    if (citRatePct === undefined) {
+      const saved = Number(settingsMap.cit_rate_pct ?? 20)
+      citRatePct = Number.isFinite(saved) && saved > 0 ? saved : 20
+    } else if (Number.isFinite(citRatePct) && citRatePct > 0 && citRatePct <= 50) {
+      this.setSetting(workspaceId, "cit_rate_pct", String(citRatePct), "Thuế suất TNDN áp dụng (%)")
+    }
+
+    let priorLoss = opts.priorLossCarryForwardVnd
+    if (priorLoss === undefined) {
+      const saved = Number(settingsMap.cit_prior_loss_vnd ?? 0)
+      priorLoss = Number.isFinite(saved) && saved > 0 ? Math.round(saved) : 0
+    } else if (Number.isFinite(priorLoss) && priorLoss >= 0) {
+      this.setSetting(workspaceId, "cit_prior_loss_vnd", String(Math.round(priorLoss)), "Lỗ từ các năm trước chuyển sang [C3a]")
+    }
+
+    let manualUp = opts.manualUpwardAdjustmentVnd
+    if (manualUp === undefined) {
+      const saved = Number(settingsMap.cit_manual_upward_vnd ?? 0)
+      manualUp = Number.isFinite(saved) && saved > 0 ? Math.round(saved) : 0
+    } else if (Number.isFinite(manualUp) && manualUp >= 0) {
+      this.setSetting(workspaceId, "cit_manual_upward_vnd", String(Math.round(manualUp)), "Điều chỉnh tăng lợi nhuận trước thuế khác [B7]")
+    }
+
+    let manualDown = opts.manualDownwardAdjustmentVnd
+    if (manualDown === undefined) {
+      const saved = Number(settingsMap.cit_manual_downward_vnd ?? 0)
+      manualDown = Number.isFinite(saved) && saved > 0 ? Math.round(saved) : 0
+    } else if (Number.isFinite(manualDown) && manualDown >= 0) {
+      this.setSetting(workspaceId, "cit_manual_downward_vnd", String(Math.round(manualDown)), "Điều chỉnh giảm / Thu nhập miễn thuế [B8]")
+    }
+
+    const fs = this.getFinancialStatements(workspaceId, { dateFrom: opts.dateFrom, dateTo: opts.dateTo })
+    const conds = [eq(schema.transactions.workspaceId, workspaceId)]
+    if (opts.dateFrom) conds.push(gte(schema.transactions.issuedAt, opts.dateFrom))
+    if (opts.dateTo) conds.push(lte(schema.transactions.issuedAt, opts.dateTo))
+    const txs = this.db
+      .select({
+        id: schema.transactions.id,
+        direction: schema.transactions.direction,
+        name: schema.transactions.name,
+        merchant: schema.transactions.merchant,
+        merchantTaxCode: schema.transactions.merchantTaxCode,
+        invoiceNumber: schema.transactions.invoiceNumber,
+        issuedAt: schema.transactions.issuedAt,
+        preTaxAmount: schema.transactions.preTaxAmount,
+        vatAmount: schema.transactions.vatAmount,
+        totalAmount: schema.transactions.totalAmount,
+        fxRateDecimal: schema.transactions.fxRateDecimal,
+        convertedTotalVnd: schema.transactions.convertedTotalVnd,
+        paymentMethod: schema.transactions.paymentMethod,
+        categoryCode: schema.transactions.categoryCode,
+        complianceStatus: schema.transactions.complianceStatus
+      })
+      .from(schema.transactions)
+      .where(and(...conds))
+      .all()
+
+    const cats = this.db
+      .select({
+        code: schema.categories.code,
+        name: schema.categories.name,
+        taxDeductibleDefault: schema.categories.taxDeductibleDefault
+      })
+      .from(schema.categories)
+      .where(eq(schema.categories.workspaceId, workspaceId))
+      .all()
+
+    const cps = this.db
+      .select({
+        taxCode: schema.counterparties.taxCode,
+        status: schema.counterparties.status
+      })
+      .from(schema.counterparties)
+      .where(eq(schema.counterparties.workspaceId, workspaceId))
+      .all()
+
+    // Auto-calculate provisional CIT paid from debit postings to TK 3334 (Nợ 3334 / Có 111,112) in period
+    const citPaidParams: unknown[] = [workspaceId]
+    let citPaidSql = `SELECT COALESCE(SUM(jl.amount_vnd), 0) AS totalPaid
+       FROM journal_lines jl
+       JOIN journal_entries je ON jl.entry_id = je.id
+       WHERE je.workspace_id = ? AND jl.debit_account LIKE '3334%' AND (jl.credit_account LIKE '111%' OR jl.credit_account LIKE '112%')`
+    if (opts.dateFrom) {
+      citPaidSql += ` AND je.voucher_date >= ?`
+      citPaidParams.push(opts.dateFrom)
+    }
+    if (opts.dateTo) {
+      citPaidSql += ` AND je.voucher_date <= ?`
+      citPaidParams.push(opts.dateTo)
+    }
+    const citPaidRow = this.sqlite.prepare(citPaidSql).get(...citPaidParams) as { totalPaid?: number } | undefined
+    const provisionalAutoFromLedgerVnd = Math.max(0, Math.round(Number(citPaidRow?.totalPaid ?? 0)))
+
+    let provisionalPaid = opts.provisionalCitPaidVnd
+    if (provisionalPaid === undefined) {
+      if (settingsMap.cit_provisional_paid_vnd !== undefined && settingsMap.cit_provisional_paid_vnd !== "") {
+        const saved = Number(settingsMap.cit_provisional_paid_vnd)
+        provisionalPaid = Number.isFinite(saved) && saved >= 0 ? Math.round(saved) : provisionalAutoFromLedgerVnd
+      } else {
+        provisionalPaid = provisionalAutoFromLedgerVnd
+      }
+    } else if (Number.isFinite(provisionalPaid) && provisionalPaid >= 0) {
+      this.setSetting(
+        workspaceId,
+        "cit_provisional_paid_vnd",
+        String(Math.round(provisionalPaid)),
+        "Thuế TNDN đã tạm nộp 4 quý trong năm [E]"
+      )
+    }
+
+    const refDate = opts.dateTo || opts.dateFrom || new Date().toISOString().slice(0, 10)
+    const fiscalYear = Number(refDate.slice(0, 4)) || new Date().getFullYear()
+
+    return computeCitDeclaration03({
+      workspaceName: ws.name,
+      workspaceTaxCode: ws.taxCode,
+      regime: ws.accountingRegime as AccountingRegime,
+      fiscalYear,
+      dateFrom: opts.dateFrom,
+      dateTo: opts.dateTo,
+      financialStatements: fs,
+      transactions: txs,
+      categories: cats,
+      counterparties: cps,
+      citRatePct,
+      priorLossCarryForwardVnd: priorLoss,
+      provisionalCitPaidVnd: provisionalPaid,
+      provisionalAutoFromLedgerVnd,
+      manualUpwardAdjustmentVnd: manualUp,
+      manualDownwardAdjustmentVnd: manualDown,
+      nonCashThresholdOverrideVnd: this.getNonCashThresholdOverride(workspaceId)
+    })
+  }
+
+  exportHtkk03TndnXml(
+    workspaceId: string,
+    opts: Parameters<TTaxService["getCitDeclaration03"]>[1] = {}
+  ) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const report = this.getCitDeclaration03(workspaceId, opts)
+    const xml = renderHtkk03TndnXml(report, { address: ws.address })
+    return {
+      filename: `03_TNDN_${ws.taxCode}_${report.fiscalYear}.xml`,
+      buffer: Buffer.from(xml, "utf8")
+    }
+  }
+
+  async exportCitDeclaration03Excel(
+    workspaceId: string,
+    opts: Parameters<TTaxService["getCitDeclaration03"]>[1] = {}
+  ) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const report = this.getCitDeclaration03(workspaceId, opts)
+    return {
+      filename: `03_TNDN_${ws.taxCode}_${report.fiscalYear}.xlsx`,
+      buffer: await exportCitDeclaration03ExcelBuffer({ report })
+    }
+  }
+
+  getHkdDeclaration01Cnkd(
+    workspaceId: string,
+    opts: {
+      dateFrom?: string
+      dateTo?: string
+      primarySector?: HkdTaxSectorCode
+      annualExemptThresholdVnd?: number
+    } = {}
+  ): HkdDeclaration01CnkdReport {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const settingsMap = this.getSettings(workspaceId)
+    const taxPeriodType: "monthly" | "quarterly" = settingsMap.tax_period === "monthly" ? "monthly" : "quarterly"
+
+    let primarySector: HkdTaxSectorCode = opts.primarySector ?? "pp"
+    if (opts.primarySector) {
+      this.setSetting(workspaceId, "hkd_primary_sector", opts.primarySector, "Ngành nghề chính Hộ kinh doanh (TT 40)")
+    } else if (
+      settingsMap.hkd_primary_sector &&
+      HKD_TAX_SECTORS.some((s) => s.code === settingsMap.hkd_primary_sector)
+    ) {
+      primarySector = settingsMap.hkd_primary_sector as HkdTaxSectorCode
+    }
+
+    let exemptThreshold = opts.annualExemptThresholdVnd
+    if (exemptThreshold === undefined) {
+      const saved = Number(settingsMap.hkd_exempt_threshold_vnd ?? 500_000_000)
+      exemptThreshold = Number.isFinite(saved) && saved >= 0 ? Math.round(saved) : 500_000_000
+    } else if (Number.isFinite(exemptThreshold) && exemptThreshold >= 0) {
+      this.setSetting(
+        workspaceId,
+        "hkd_exempt_threshold_vnd",
+        String(Math.round(exemptThreshold)),
+        "Ngưỡng doanh thu miễn thuế HKD/năm (VND)"
+      )
+    }
+
+    const conds = [eq(schema.transactions.workspaceId, workspaceId)]
+    if (opts.dateFrom) conds.push(gte(schema.transactions.issuedAt, opts.dateFrom))
+    if (opts.dateTo) conds.push(lte(schema.transactions.issuedAt, opts.dateTo))
+    const txs = this.db
+      .select({
+        id: schema.transactions.id,
+        direction: schema.transactions.direction,
+        totalAmount: schema.transactions.totalAmount,
+        convertedTotalVnd: schema.transactions.convertedTotalVnd,
+        categoryCode: schema.transactions.categoryCode,
+        invoiceSymbol: schema.transactions.invoiceSymbol,
+        name: schema.transactions.name,
+        issuedAt: schema.transactions.issuedAt
+      })
+      .from(schema.transactions)
+      .where(and(...conds))
+      .all()
+
+    const refDate = opts.dateTo || opts.dateFrom || new Date().toISOString().slice(0, 10)
+    const refYear = Number(refDate.slice(0, 4)) || new Date().getFullYear()
+    const refMonth = Number(refDate.slice(5, 7)) || new Date().getMonth() + 1
+    const periodNumber = taxPeriodType === "monthly" ? refMonth : Math.ceil(refMonth / 3)
+    const periodLabel =
+      opts.dateFrom || opts.dateTo
+        ? `${opts.dateFrom ?? "..."} → ${opts.dateTo ?? "..."}`
+        : taxPeriodType === "monthly"
+          ? `T${String(periodNumber).padStart(2, "0")}/${refYear}`
+          : `Q${periodNumber}/${refYear}`
+
+    // Compute YTD revenue across the calendar year to evaluate 500M exempt & 1B POS thresholds accurately
+    const ytdRow = this.sqlite
+      .prepare(
+        `SELECT COALESCE(SUM(COALESCE(converted_total_vnd, total_amount)), 0) AS ytdRev
+         FROM transactions
+         WHERE workspace_id = ? AND direction = 'output' AND issued_at >= ? AND issued_at <= ?`
+      )
+      .get(workspaceId, `${refYear}-01-01`, `${refYear}-12-31`) as { ytdRev?: number } | undefined
+    const ytdRevenueVnd = Math.round(Number(ytdRow?.ytdRev ?? 0))
+
+    // Detect multi-sector revenue posted directly into S1-DT-PP / S1-DT-DV / S1-DT-SX / S1-DT-KHAC accounts
+    const accParams: unknown[] = [workspaceId]
+    let accSql = `SELECT jl.credit_account AS acc, COALESCE(SUM(jl.amount_vnd), 0) AS rev, COUNT(*) AS cnt
+       FROM journal_lines jl
+       JOIN journal_entries je ON jl.entry_id = je.id
+       WHERE je.workspace_id = ? AND jl.credit_account IN ('S1-DT-PP', 'S1-DT-DV', 'S1-DT-SX', 'S1-DT-KHAC')`
+    if (opts.dateFrom) {
+      accSql += ` AND je.voucher_date >= ?`
+      accParams.push(opts.dateFrom)
+    }
+    if (opts.dateTo) {
+      accSql += ` AND je.voucher_date <= ?`
+      accParams.push(opts.dateTo)
+    }
+    accSql += ` GROUP BY jl.credit_account`
+    const accRows = this.sqlite.prepare(accSql).all(...accParams) as Array<{ acc: string; rev: number; cnt: number }>
+    const hasExplicitSectorPosting = accRows.length >= 2 || accRows.some((r) => r.acc !== "S1-DT-PP")
+    const sectorAccountTotals: Partial<Record<HkdTaxSectorCode, { revenueVnd: number; count: number }>> = {}
+    if (hasExplicitSectorPosting) {
+      for (const r of accRows) {
+        const sec = HKD_TAX_SECTORS.find((s) => s.accountCode === r.acc)
+        if (sec) sectorAccountTotals[sec.code] = { revenueVnd: Math.round(Number(r.rev ?? 0)), count: Number(r.cnt ?? 0) }
+      }
+    }
+
+    return computeHkdDeclaration01Cnkd({
+      workspaceName: ws.name,
+      workspaceTaxCode: ws.taxCode,
+      periodLabel,
+      taxPeriodType,
+      year: refYear,
+      periodNumber,
+      primarySector,
+      transactions: txs,
+      ytdRevenueVnd,
+      annualExemptThresholdVnd: exemptThreshold,
+      sectorAccountTotals: hasExplicitSectorPosting ? sectorAccountTotals : undefined
+    })
+  }
+
+  exportHtkk01CnkdXml(
+    workspaceId: string,
+    opts: Parameters<TTaxService["getHkdDeclaration01Cnkd"]>[1] = {}
+  ) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const report = this.getHkdDeclaration01Cnkd(workspaceId, opts)
+    const xml = renderHtkk01CnkdXml(report, { address: ws.address })
+    const tag =
+      report.taxPeriodType === "monthly"
+        ? `T${String(report.periodNumber).padStart(2, "0")}_${report.year}`
+        : `Q${report.periodNumber}_${report.year}`
+    return {
+      filename: `01_CNKD_${ws.taxCode}_${tag}.xml`,
+      buffer: Buffer.from(xml, "utf8")
+    }
+  }
+
+  async reconcileGdtInvoices(
+    workspaceId: string,
+    params: {
+      direction: "input" | "output"
+      dateFrom?: string
+      dateTo?: string
+      gdtInvoices?: GdtInvoiceSummary[]
+      file?: { filename: string; base64: string }
+    }
+  ): Promise<GdtReconciliationReport> {
+    let source: "gdt_portal" | "gdt_file" = "gdt_portal"
+    let gdtList: GdtInvoiceSummary[] = params.gdtInvoices ?? []
+    if (params.file) {
+      source = "gdt_file"
+      const buf = Buffer.from(params.file.base64, "base64")
+      gdtList = await parseGdtPortalExportBuffer(params.file.filename, buf)
+      if (gdtList.length === 0) {
+        throw new Error("Không nhận diện được dòng hóa đơn hợp lệ trong tệp Cổng Thuế (cần cột Số hóa đơn và MST/Ký hiệu).")
+      }
+    }
+
+    const conds = [eq(schema.transactions.workspaceId, workspaceId), eq(schema.transactions.direction, params.direction)]
+    if (params.dateFrom) conds.push(gte(schema.transactions.issuedAt, params.dateFrom))
+    if (params.dateTo) conds.push(lte(schema.transactions.issuedAt, params.dateTo))
+    const ledgerTxs = this.db
+      .select({
+        id: schema.transactions.id,
+        direction: schema.transactions.direction,
+        merchant: schema.transactions.merchant,
+        merchantTaxCode: schema.transactions.merchantTaxCode,
+        invoiceSymbol: schema.transactions.invoiceSymbol,
+        invoiceNumber: schema.transactions.invoiceNumber,
+        issuedAt: schema.transactions.issuedAt,
+        preTaxAmount: schema.transactions.preTaxAmount,
+        vatAmount: schema.transactions.vatAmount,
+        totalAmount: schema.transactions.totalAmount,
+        convertedTotalVnd: schema.transactions.convertedTotalVnd
+      })
+      .from(schema.transactions)
+      .where(and(...conds))
+      .all()
+
+    return reconcileGdtInvoicesWithLedger({
+      direction: params.direction,
+      source,
+      gdtInvoices: gdtList,
+      ledgerTransactions: ledgerTxs
+    })
+  }
+
+  async exportGdtReconciliationExcel(workspaceId: string, report: GdtReconciliationReport) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    return {
+      filename: `doi_chieu_gdt_${ws.taxCode}_${report.direction}_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      buffer: await exportGdtReconciliationExcelBuffer({
+        workspaceName: ws.name,
+        workspaceTaxCode: ws.taxCode,
+        report
+      })
+    }
+  }
+
   async exportFinancialStatementsExcel(
     workspaceId: string,
     opts: { dateFrom?: string; dateTo?: string; compareDateFrom?: string; compareDateTo?: string } = {}
@@ -3248,9 +3637,60 @@ export class TTaxService {
         matchedTransactionId: primaryTxId,
         matchedTransaction: primaryTxId ? matchedMap.get(primaryTxId) ?? null : null,
         matches: multi,
-        matchedTotalVnd
+        matchedTotalVnd,
+        intent: classifyBankRowIntent(s)
       }
     })
+  }
+
+  autoConfirmHighConfidenceBankMatches(workspaceId: string, minConfidence = 0.85) {
+    const threshold = Math.max(0.5, Math.min(1, Number(minConfidence) || 0.85))
+    const suggested = this.db
+      .select()
+      .from(schema.bankStatements)
+      .where(and(eq(schema.bankStatements.workspaceId, workspaceId), eq(schema.bankStatements.matchStatus, "suggested")))
+      .all()
+
+    let confirmed = 0
+    let skippedLocked = 0
+    for (const row of suggested) {
+      if (!row.matchedTransactionId || (row.matchConfidence ?? 0) < threshold) continue
+      try {
+        this.addBankMatch(workspaceId, row.id, row.matchedTransactionId)
+        confirmed += 1
+      } catch {
+        skippedLocked += 1
+      }
+    }
+    return { confirmed, skippedLocked, minConfidence: threshold }
+  }
+
+  async exportBankReconciliationExcel(workspaceId: string) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const stmts = this.listBankStatements(workspaceId)
+    return {
+      filename: `doi_chieu_sao_ke_${ws.taxCode}_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      buffer: await exportBankReconciliationExcelBuffer({
+        workspaceName: ws.name,
+        workspaceTaxCode: ws.taxCode,
+        rows: stmts.map((s) => ({
+          bankCode: s.bankCode,
+          txDate: s.txDate,
+          description: s.description,
+          debitAmount: s.debitAmount,
+          creditAmount: s.creditAmount,
+          matchStatus: s.matchStatus,
+          matchedInvoiceSummary:
+            s.matches.length > 0
+              ? s.matches.map((m) => `${m.invoiceNumber ? `HĐ ${m.invoiceNumber}` : ""} ${m.merchant ?? ""}`.trim()).join("; ")
+              : s.matchedTransaction
+                ? `${s.matchedTransaction.invoiceNumber ? `HĐ ${s.matchedTransaction.invoiceNumber}` : ""} ${s.matchedTransaction.merchant ?? ""}`.trim()
+                : "",
+          matchedTotalVnd: s.matchedTotalVnd
+        }))
+      })
+    }
   }
 
   private syncBankStatementSummaryInTx(
@@ -3655,13 +4095,19 @@ export class TTaxService {
     if (!ws) throw new Error("Workspace không tồn tại.")
     const sec = HKD_TAX_SECTORS.find((s) => s.code === sectorCode) ?? HKD_TAX_SECTORS[0]!
     const rows = this.buildExportRows(workspaceId, filters)
+    const declaration = this.getHkdDeclaration01Cnkd(workspaceId, {
+      dateFrom: filters.dateFrom,
+      dateTo: filters.dateTo,
+      primarySector: sectorCode
+    })
     return {
-      filename: `so_hkd_s1_s2_${sectorCode}.xlsx`,
+      filename: `so_hkd_s1_s2_01cnkd_${sectorCode}.xlsx`,
       buffer: await exportHkdBookExcelBuffer({
         workspaceName: ws.name,
         workspaceTaxCode: ws.taxCode,
         sectorLabel: sec.label,
-        rows
+        rows,
+        declaration
       })
     }
   }
@@ -3769,6 +4215,7 @@ export class TTaxService {
         totalAmount: schema.transactions.totalAmount,
         convertedTotalVnd: schema.transactions.convertedTotalVnd,
         currencyCode: schema.transactions.currencyCode,
+        vatRateCode: schema.transactions.vatRateCode,
         invoiceSymbol: schema.transactions.invoiceSymbol,
         invoiceNumber: schema.transactions.invoiceNumber,
         categoryCode: schema.transactions.categoryCode,
@@ -4429,6 +4876,8 @@ export class TTaxService {
         listCounterparties: async () => this.listCounterparties(workspaceId) as unknown as Array<Record<string, unknown>>,
         getFinancialStatements: async (dateFrom, dateTo) => this.getFinancialStatements(workspaceId, { dateFrom, dateTo }),
         getVatDeclaration01: async (dateFrom, dateTo) => this.getVatDeclaration01(workspaceId, { dateFrom, dateTo }),
+        getCitDeclaration03: async (dateFrom, dateTo) => this.getCitDeclaration03(workspaceId, { dateFrom, dateTo }),
+        getHkdDeclaration01Cnkd: async (dateFrom, dateTo) => this.getHkdDeclaration01Cnkd(workspaceId, { dateFrom, dateTo }),
         analyzeAttachment: async (att, preferredProv, signal) => {
           const rawB64 = att.base64.includes(",") ? att.base64.split(",")[1]! : att.base64
           const buf = Buffer.from(rawB64, "base64")

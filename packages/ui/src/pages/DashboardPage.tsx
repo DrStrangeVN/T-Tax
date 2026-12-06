@@ -425,12 +425,24 @@ export function DashboardPage({
 
             <button
               type="button"
-              onClick={() => (onOpenAccountingTab ? onOpenAccountingTab("vat") : onNavigate("accounting"))}
+              onClick={() =>
+                onOpenAccountingTab
+                  ? onOpenAccountingTab(workspace.accountingRegime === "HKD_2026" ? "hkd" : "cit")
+                  : onNavigate("accounting")
+              }
               className="text-left rounded-[12px] border border-[var(--line)] bg-[var(--panel)] hover:border-[var(--line2)] px-3.5 py-2.5 transition-colors"
             >
-              <div className="text-[10.5px] text-[var(--muted)]">Tờ khai 01/GTGT (HTKK XML)</div>
+              <div className="text-[10.5px] text-[var(--muted)]">
+                {workspace.accountingRegime === "HKD_2026"
+                  ? "Tờ khai 01/CNKD (HKD 2026)"
+                  : "Tờ khai 01/GTGT & 03/TNDN (HTKK)"}
+              </div>
               <div className="text-[14.5px] font-bold tnum text-[var(--cyan)] mt-0.5">Sẵn sàng kết xuất</div>
-              <div className="text-[10.5px] text-[var(--dim)]">Mở chỉ tiêu [22]–[43] & Xuất XML</div>
+              <div className="text-[10.5px] text-[var(--dim)]">
+                {workspace.accountingRegime === "HKD_2026"
+                  ? "Ngưỡng 500tr / 1 tỷ NĐ 70 & XML HTKK"
+                  : "Quyết toán 03/TNDN, B4 & XML HTKK 5.x"}
+              </div>
             </button>
 
             <button
@@ -440,7 +452,7 @@ export function DashboardPage({
             >
               <div className="text-[10.5px] text-[var(--muted)]">Trợ lý AI & Kiểm toán Thuế</div>
               <div className="text-[14.5px] font-bold text-[var(--text)] mt-0.5">Hỏi đáp & Quét rủi ro</div>
-              <div className="text-[10.5px] text-[var(--dim)]">Phím tắt ⌘J · MCP v2 (18 tools)</div>
+              <div className="text-[10.5px] text-[var(--dim)]">Phím tắt ⌘J · MCP v2 (20 tools)</div>
             </button>
           </div>
         )}

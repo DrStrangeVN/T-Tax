@@ -362,6 +362,14 @@ app.post("/api/rpc", async (c) => {
         return c.json({ ok: true })
       case "quickPostBankStatement":
         return c.json(await service.quickPostBankStatement(args[0] as string, args[1] as string, args[2] as never))
+      case "autoConfirmHighConfidenceBankMatches":
+        return c.json(service.autoConfirmHighConfidenceBankMatches(args[0] as string, args[1] as number | undefined))
+      case "getCitDeclaration03":
+        return c.json(service.getCitDeclaration03(args[0] as string, args[1] as never))
+      case "getHkdDeclaration01Cnkd":
+        return c.json(service.getHkdDeclaration01Cnkd(args[0] as string, args[1] as never))
+      case "reconcileGdtInvoices":
+        return c.json(await service.reconcileGdtInvoices(args[0] as string, args[1] as never))
       case "getAppData": {
         if (["llm_providers", "mcp_host"].includes(String(args[1]))) return c.text("Use the dedicated settings API for secrets.", 403)
         const data = service.getAppData<Record<string, unknown>>(args[0] as string, args[1] as string)
@@ -429,6 +437,11 @@ app.post("/api/rpc", async (c) => {
       case "exportArApAgingExcel":
       case "exportBatchXmlExcel":
       case "exportHtkk01GtgtXml":
+      case "exportHtkk03TndnXml":
+      case "exportCitDeclaration03Excel":
+      case "exportHtkk01CnkdXml":
+      case "exportGdtReconciliationExcel":
+      case "exportBankReconciliationExcel":
       case "exportFinancialStatementsExcel":
       case "exportGeneralJournalExcel":
       case "exportCashBankBookExcel":
@@ -596,6 +609,11 @@ app.post("/api/export-custom", async (c) => {
       | "batch_xml"
       | "aging"
       | "vat01_xml"
+      | "cit03_xml"
+      | "cit03_excel"
+      | "hkd01_xml"
+      | "gdt_reconcile_excel"
+      | "bank_reconcile_excel"
       | "financial_statements"
       | "general_journal"
       | "cash_s07"
@@ -605,6 +623,7 @@ app.post("/api/export-custom", async (c) => {
     sectorCode?: never
     filters?: never
     items?: never
+    report?: never
     asOfDate?: string
     priorCarryForwardVnd?: number
     autoExcludeNonCashFromCt25?: boolean
@@ -626,13 +645,23 @@ app.post("/api/export-custom", async (c) => {
                 ct37AdjustDecreaseVnd: body.ct37AdjustDecreaseVnd,
                 ct38AdjustIncreaseVnd: body.ct38AdjustIncreaseVnd
               })
-            : body.type === "financial_statements"
-              ? await service.exportFinancialStatementsExcel(body.workspaceId!, body.filters)
-              : body.type === "general_journal"
-                ? await service.exportGeneralJournalExcel(body.workspaceId!, body.filters)
-                : body.type === "cash_s07" || body.type === "bank_s08"
-                  ? await service.exportCashBankBookExcel(body.workspaceId!, body.type, body.filters)
-                  : await service.exportBatchXmlExcel(body.items!)
+            : body.type === "cit03_xml"
+              ? service.exportHtkk03TndnXml(body.workspaceId!, body.filters)
+              : body.type === "cit03_excel"
+                ? await service.exportCitDeclaration03Excel(body.workspaceId!, body.filters)
+                : body.type === "hkd01_xml"
+                  ? service.exportHtkk01CnkdXml(body.workspaceId!, body.filters)
+                  : body.type === "gdt_reconcile_excel"
+                    ? await service.exportGdtReconciliationExcel(body.workspaceId!, body.report!)
+                    : body.type === "bank_reconcile_excel"
+                      ? await service.exportBankReconciliationExcel(body.workspaceId!)
+                      : body.type === "financial_statements"
+                        ? await service.exportFinancialStatementsExcel(body.workspaceId!, body.filters)
+                        : body.type === "general_journal"
+                          ? await service.exportGeneralJournalExcel(body.workspaceId!, body.filters)
+                          : body.type === "cash_s07" || body.type === "bank_s08"
+                            ? await service.exportCashBankBookExcel(body.workspaceId!, body.type, body.filters)
+                            : await service.exportBatchXmlExcel(body.items!)
   return new Response(new Uint8Array(res.buffer), {
     headers: {
       "Content-Type": "application/octet-stream",

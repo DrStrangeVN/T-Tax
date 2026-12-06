@@ -34,7 +34,7 @@ interface CommandPaletteProps {
   onOpenCounterparty?: (taxCode: string) => void
   onCreateTransaction?: () => void
   onCreateJournalVoucher?: () => void
-  onOpenAccountingTab?: (tab: "journal" | "trial_balance" | "statements" | "vat" | "hkd" | "bank" | "aging" | "assets") => void
+  onOpenAccountingTab?: (tab: "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "bank" | "aging" | "assets") => void
   onOpenCopilotTab?: (tab: "chat" | "audit" | "forecast" | "mcp") => void
   workspaceId: string
   workspaces: WorkspaceDTO[]
@@ -181,9 +181,17 @@ export function CommandPalette({
           action: () => onOpenAccountingTab("vat")
         },
         {
+          id: "tab-cit",
+          label: "Mở Quyết toán Thuế TNDN (03/TNDN + B4 + NĐ 91)",
+          keywords: "quyet toan thue tndn 03/tndn chi phi khong duoc tru b4 tam nop 80 htkk xml",
+          icon: Scale,
+          iconClass: "text-[var(--cyan)]",
+          action: () => onOpenAccountingTab("cit")
+        },
+        {
           id: "tab-hkd",
-          label: "Mở Sổ Doanh thu & Chi phí HKD (S1/S2-HKD)",
-          keywords: "so ho kinh doanh s1 hkd s2 hkd thong tu 88",
+          label: "Mở Tờ khai 01/CNKD & Sổ Hộ kinh doanh (S1/S2-HKD)",
+          keywords: "so ho kinh doanh s1 hkd s2 hkd 01/cnkd thong tu 88 bo thue khoan",
           icon: BookOpenCheck,
           iconClass: "text-[var(--green)]",
           action: () => onOpenAccountingTab("hkd")

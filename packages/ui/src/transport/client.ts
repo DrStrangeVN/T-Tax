@@ -8,6 +8,7 @@ import type {
   AuditIssue,
   BatchAnalyzeProgressEvent,
   CashflowAnalytics,
+  CitDeclaration03Report,
   CopilotAttachmentInput,
   DocumentAnalysisOutcome,
   ExternalMcpServerConfig,
@@ -15,6 +16,8 @@ import type {
   FixedAssetDTO,
   GdtCaptchaChallenge,
   GdtInvoiceSummary,
+  GdtReconciliationReport,
+  HkdDeclaration01CnkdReport,
   HkdTaxSectorCode,
   LLMProviderConfig,
   LLMProviderType,
@@ -236,6 +239,81 @@ export interface TTaxTransport {
     workspaceId: string,
     kind: "cash_s07" | "bank_s08",
     opts?: { dateFrom?: string; dateTo?: string }
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
+  getCitDeclaration03?: (
+    workspaceId: string,
+    opts?: {
+      dateFrom?: string
+      dateTo?: string
+      citRatePct?: number
+      priorLossCarryForwardVnd?: number
+      provisionalCitPaidVnd?: number
+      manualUpwardAdjustmentVnd?: number
+      manualDownwardAdjustmentVnd?: number
+    }
+  ) => Promise<CitDeclaration03Report>
+  exportHtkk03TndnXml?: (
+    workspaceId: string,
+    opts?: {
+      dateFrom?: string
+      dateTo?: string
+      citRatePct?: number
+      priorLossCarryForwardVnd?: number
+      provisionalCitPaidVnd?: number
+      manualUpwardAdjustmentVnd?: number
+      manualDownwardAdjustmentVnd?: number
+    }
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
+  exportCitDeclaration03Excel?: (
+    workspaceId: string,
+    opts?: {
+      dateFrom?: string
+      dateTo?: string
+      citRatePct?: number
+      priorLossCarryForwardVnd?: number
+      provisionalCitPaidVnd?: number
+      manualUpwardAdjustmentVnd?: number
+      manualDownwardAdjustmentVnd?: number
+    }
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
+  getHkdDeclaration01Cnkd?: (
+    workspaceId: string,
+    opts?: {
+      dateFrom?: string
+      dateTo?: string
+      primarySector?: HkdTaxSectorCode
+      annualExemptThresholdVnd?: number
+    }
+  ) => Promise<HkdDeclaration01CnkdReport>
+  exportHtkk01CnkdXml?: (
+    workspaceId: string,
+    opts?: {
+      dateFrom?: string
+      dateTo?: string
+      primarySector?: HkdTaxSectorCode
+      annualExemptThresholdVnd?: number
+    }
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
+  reconcileGdtInvoices?: (
+    workspaceId: string,
+    params: {
+      direction: TransactionDirection
+      dateFrom?: string
+      dateTo?: string
+      gdtInvoices?: GdtInvoiceSummary[]
+      file?: { filename: string; base64: string }
+    }
+  ) => Promise<GdtReconciliationReport>
+  exportGdtReconciliationExcel?: (
+    workspaceId: string,
+    report: GdtReconciliationReport
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
+  autoConfirmHighConfidenceBankMatches?: (
+    workspaceId: string,
+    minConfidence?: number
+  ) => Promise<{ confirmed: number; skippedLocked: number; minConfidence: number }>
+  exportBankReconciliationExcel?: (
+    workspaceId: string
   ) => Promise<{ savedPath?: string; canceled?: boolean }>
   getTrialBalance: (workspaceId: string, opts?: { dateFrom?: string; dateTo?: string }) => Promise<TrialBalanceRow[]>
   listOpeningBalances?: (workspaceId: string) => Promise<OpeningBalanceRow[]>
@@ -580,6 +658,21 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
         { type: kind, workspaceId: wsId, filters: opts },
         kind === "cash_s07" ? "so_quy_tien_mat_S07.xlsx" : "so_tien_gui_nh_S08.xlsx"
       ),
+    getCitDeclaration03: (wsId, opts) => post("/rpc", { method: "getCitDeclaration03", args: [wsId, opts] }),
+    exportHtkk03TndnXml: (wsId, opts) =>
+      downloadFile("/export-custom", { type: "cit03_xml", workspaceId: wsId, filters: opts }, "03_TNDN_HTKK.xml"),
+    exportCitDeclaration03Excel: (wsId, opts) =>
+      downloadFile("/export-custom", { type: "cit03_excel", workspaceId: wsId, filters: opts }, "03_TNDN_quyet_toan.xlsx"),
+    getHkdDeclaration01Cnkd: (wsId, opts) => post("/rpc", { method: "getHkdDeclaration01Cnkd", args: [wsId, opts] }),
+    exportHtkk01CnkdXml: (wsId, opts) =>
+      downloadFile("/export-custom", { type: "hkd01_xml", workspaceId: wsId, filters: opts }, "01_CNKD_HTKK.xml"),
+    reconcileGdtInvoices: (wsId, p) => post("/rpc", { method: "reconcileGdtInvoices", args: [wsId, p] }),
+    exportGdtReconciliationExcel: (wsId, report) =>
+      downloadFile("/export-custom", { type: "gdt_reconcile_excel", workspaceId: wsId, report }, "doi_chieu_gdt.xlsx"),
+    autoConfirmHighConfidenceBankMatches: (wsId, minConfidence) =>
+      post("/rpc", { method: "autoConfirmHighConfidenceBankMatches", args: [wsId, minConfidence] }),
+    exportBankReconciliationExcel: (wsId) =>
+      downloadFile("/export-custom", { type: "bank_reconcile_excel", workspaceId: wsId }, "doi_chieu_sao_ke.xlsx"),
     getTrialBalance: (wsId, opts) => post("/rpc", { method: "getTrialBalance", args: [wsId, opts] }),
     listOpeningBalances: (wsId) => post("/rpc", { method: "listOpeningBalances", args: [wsId] }),
     saveOpeningBalances: (wsId, rows) => post("/rpc", { method: "saveOpeningBalances", args: [wsId, rows] }),

@@ -3,7 +3,10 @@ import JSZip from "jszip"
 import { format as formatCsv } from "@fast-csv/format"
 import type {
   AccountLedgerRow,
+  CitDeclaration03Report,
   FinancialStatementsReport,
+  GdtReconciliationReport,
+  HkdDeclaration01CnkdReport,
   ParsedEInvoice,
   TrialBalanceRow,
   XmlSignatureVerification
@@ -518,8 +521,10 @@ export async function exportHkdBookExcelBuffer(params: {
   workspaceTaxCode: string
   sectorLabel: string
   rows: ExportInvoiceRow[]
+  declaration?: HkdDeclaration01CnkdReport
 }): Promise<Buffer> {
   const wb = new ExcelJS.Workbook()
+  wb.creator = "T-Tax"
   const s1 = wb.addWorksheet("S1-HKD Doanh thu")
   s1.addRow([`HỘ KINH DOANH: ${params.workspaceName}`, `MST: ${params.workspaceTaxCode}`]).font = { bold: true }
   s1.addRow([`SỔ DOANH THU BÁN HÀNG HÓA, DỊCH VỤ (S1-HKD) — ${params.sectorLabel}`]).font = { bold: true, size: 12 }
@@ -546,6 +551,56 @@ export async function exportHkdBookExcelBuffer(params: {
     row.getCell(6).numFmt = "#,##0"
   }
   s2.columns = [{ width: 14 }, { width: 14 }, { width: 28 }, { width: 15 }, { width: 34 }, { width: 18 }]
+
+  if (params.declaration) {
+    const d = params.declaration
+    const s3 = wb.addWorksheet("01-CNKD To khai HKD")
+    s3.addRow([`HỘ KINH DOANH: ${params.workspaceName}`, "", `MST: ${params.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
+    s3.addRow([`TỜ KHAI THUẾ HỘ KINH DOANH MẪU 01/CNKD — Kỳ: ${d.periodLabel} (${d.periodFromDmy} – ${d.periodToDmy})`]).font = { bold: true, size: 12, name: "Arial" }
+    s3.addRow([
+      `Doanh thu lũy kế năm: ${d.ytdRevenueVnd.toLocaleString("vi-VN")} VND · Ngưỡng miễn thuế (${d.annualExemptThresholdVnd.toLocaleString("vi-VN")} đ): ${d.belowExemptThreshold ? "DƯỚI NGƯỠNG" : "ĐẾN NGƯỠNG KÊ KHAI"} · HĐĐT Máy tính tiền (1 tỷ): ${d.cashRegisterRequired ? "BẮT BUỘC (NĐ 70/2025)" : "Chưa tới ngưỡng"}`
+    ]).font = { italic: true, size: 10, name: "Arial" }
+    s3.addRow([])
+    const h3 = s3.addRow(["Chỉ tiêu", "Nhóm ngành nghề (TT 40/2021)", "TK S1", "Doanh thu (VND)", "Thuế suất GTGT", "Thuế GTGT (VND)", "Thuế suất TNCN", "Thuế TNCN (VND)", "Tổng thuế (VND)"])
+    styleHeaderRow(h3)
+    for (const sec of d.sectors) {
+      const row = s3.addRow([
+        sec.boxCode,
+        sec.label,
+        sec.accountCode,
+        sec.revenueVnd,
+        `${sec.vatRatePct}%`,
+        sec.vatTaxVnd,
+        `${sec.pitRatePct}%`,
+        sec.pitTaxVnd,
+        sec.totalTaxVnd
+      ])
+      setTextCell(row.getCell(1), sec.boxCode)
+      setTextCell(row.getCell(3), sec.accountCode)
+      for (const c of [4, 6, 8, 9]) row.getCell(c).numFmt = "#,##0"
+    }
+    const tot = s3.addRow(["[32]", "TỔNG CỘNG DOANH THU & THUẾ PHẢI NỘP", "", d.totalRevenueVnd, "", d.totalVatTaxVnd, "", d.totalPitTaxVnd, d.totalTaxPayableVnd])
+    tot.font = { bold: true, name: "Arial" }
+    for (const c of [4, 6, 8, 9]) tot.getCell(c).numFmt = "#,##0"
+
+    s3.addRow([])
+    s3.addRow(["PHỤ LỤC 01-2/BK-HĐKD — TỔNG HỢP CHI PHÍ HOẠT ĐỘNG SXKD TRONG KỲ"]).font = { bold: true, size: 11, name: "Arial" }
+    const expRows: Array<[string, number]> = [
+      ["1. Chi phí nguyên vật liệu, hàng hóa", d.expenseBreakdown.materialsVnd],
+      ["2. Chi phí nhân công", d.expenseBreakdown.laborVnd],
+      ["3. Chi phí điện, nước, viễn thông, thuê mặt bằng", d.expenseBreakdown.utilitiesRentVnd],
+      ["4. Chi phí quản lý & dịch vụ mua ngoài khác", d.expenseBreakdown.otherExpenseVnd],
+      ["Tổng cộng chi phí S2-HKD", d.expenseBreakdown.totalExpenseVnd],
+      ["Chênh lệch Thu − Chi trong kỳ", d.netOperatingMarginVnd]
+    ]
+    for (const [lbl, val] of expRows) {
+      const er = s3.addRow(["", lbl, "", val])
+      er.getCell(4).numFmt = "#,##0"
+      if (lbl.startsWith("Tổng") || lbl.startsWith("Chênh")) er.font = { bold: true, name: "Arial" }
+    }
+    s3.columns = [{ width: 10 }, { width: 44 }, { width: 12 }, { width: 18 }, { width: 12 }, { width: 16 }, { width: 12 }, { width: 16 }, { width: 18 }]
+  }
+
   return Buffer.from(await wb.xlsx.writeBuffer())
 }
 
@@ -953,5 +1008,192 @@ export async function exportGeneralJournalExcelBuffer(params: {
     tot.getCell(7).numFmt = "#,##0"
   }
   ws.columns = [{ width: 7 }, { width: 13 }, { width: 16 }, { width: 46 }, { width: 12 }, { width: 12 }, { width: 20 }]
+  return Buffer.from(await wb.xlsx.writeBuffer())
+}
+
+/**
+ * Generates Corporate Income Tax Finalization (03/TNDN) + B4 Non-Deductible Expense Schedule Excel workbook.
+ */
+export async function exportCitDeclaration03ExcelBuffer(params: {
+  report: CitDeclaration03Report
+}): Promise<Buffer> {
+  const { report } = params
+  const wb = new ExcelJS.Workbook()
+  wb.creator = "T-Tax"
+
+  const ws = wb.addWorksheet("03-TNDN Quyet toan")
+  ws.addRow([`ĐƠN VỊ: ${report.workspaceName}`, "", `MST: ${report.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
+  ws.addRow([`TỜ KHAI QUYẾT TOÁN THUẾ THU NHẬP DOANH NGHIỆP (MẪU 03/TNDN) — ${report.periodLabel}`]).font = { bold: true, size: 13, name: "Arial" }
+  ws.addRow([
+    `Kỳ tính thuế: ${report.periodFromDmy} – ${report.periodToDmy} · Thuế suất: ${report.citRatePct}% · Kiểm tra tạm nộp 80% (NĐ 91/2022): ${report.provisionalRatioPct}% (${report.compliant80PctRule ? "ĐẠT" : `THIẾU ${report.shortfall80PctVnd.toLocaleString("vi-VN")} đ`})`
+  ]).font = { italic: true, size: 10, name: "Arial" }
+  ws.addRow([])
+  const header = ws.addRow(["Mã chỉ tiêu", "Chỉ tiêu Quyết toán Thuế TNDN (TT 80/2021)", "Công thức / Nguồn", "Số tiền (VND)"])
+  styleHeaderRow(header)
+  for (const r of report.rows) {
+    const row = ws.addRow([r.code, r.name, r.formula ?? "", r.amountVnd])
+    setTextCell(row.getCell(1), r.code)
+    row.getCell(4).numFmt = "#,##0"
+    if (r.isTotal || r.isSubtotal) row.font = { bold: true, name: "Arial" }
+  }
+  ws.addRow([])
+  ws.addRow(["", "Người lập biểu", "Kế toán trưởng", "Giám đốc / Đại diện pháp luật"]).font = { bold: true, size: 10, name: "Arial" }
+  ws.columns = [{ width: 12 }, { width: 58 }, { width: 32 }, { width: 20 }]
+
+  const wsB4 = wb.addWorksheet("Bang ke B4 Loai tru")
+  wsB4.addRow([`BẢNG KÊ CHI PHÍ KHÔNG ĐƯỢC TRỪ [B4] — ${report.workspaceName} (${report.periodLabel})`]).font = { bold: true, size: 12, name: "Arial" }
+  wsB4.addRow([])
+  const h4 = wsB4.addRow(["STT", "Ngày HĐ", "Số HĐ", "Nhà cung cấp", "MST", "Chi phí loại trừ (VND)", "VAT liên quan (VND)", "Lý do loại trừ"])
+  styleHeaderRow(h4)
+  report.nonDeductibleItems.forEach((it, idx) => {
+    const row = wsB4.addRow([
+      idx + 1,
+      it.issuedAt,
+      it.invoiceNumber,
+      it.merchant,
+      it.merchantTaxCode,
+      it.preTaxAmountVnd,
+      it.vatAmountVnd,
+      it.reasons.join("; ")
+    ])
+    setTextCell(row.getCell(3), it.invoiceNumber)
+    setTextCell(row.getCell(5), it.merchantTaxCode)
+    row.getCell(6).numFmt = "#,##0"
+    row.getCell(7).numFmt = "#,##0"
+  })
+  wsB4.columns = [{ width: 6 }, { width: 13 }, { width: 14 }, { width: 30 }, { width: 15 }, { width: 20 }, { width: 18 }, { width: 52 }]
+
+  return Buffer.from(await wb.xlsx.writeBuffer())
+}
+
+/**
+ * Generates GDT E-Invoice Portal <-> T-Tax Ledger 3-Way Reconciliation Excel workbook.
+ */
+export async function exportGdtReconciliationExcelBuffer(params: {
+  workspaceName: string
+  workspaceTaxCode: string
+  report: GdtReconciliationReport
+}): Promise<Buffer> {
+  const { report } = params
+  const wb = new ExcelJS.Workbook()
+  wb.creator = "T-Tax"
+  const ws = wb.addWorksheet("Doi chieu GDT vs So cai")
+  ws.addRow([`ĐƠN VỊ: ${params.workspaceName}`, "", `MST: ${params.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
+  ws.addRow([
+    `BÁO CÁO ĐỐI CHIẾU HÓA ĐƠN CỔNG TỔNG CỤC THUẾ ↔ SỔ CÁI (${report.direction === "input" ? "MUA VÀO" : "BÁN RA"})`
+  ]).font = { bold: true, size: 13, name: "Arial" }
+  ws.addRow([
+    `GDT: ${report.gdtCount} HĐ · Sổ T-Tax: ${report.ledgerCount} HĐ · Khớp: ${report.summary.matched} · Thiếu trên sổ: ${report.summary.missingInLedger} · Thiếu trên GDT: ${report.summary.missingInGdt} · Lệch tiền: ${report.summary.amountMismatch} · Cảnh báo hủy/TT: ${report.summary.statusAlert}`
+  ]).font = { italic: true, size: 10, name: "Arial" }
+  ws.addRow([])
+
+  const statusVi: Record<string, string> = {
+    matched: "Khớp hoàn toàn",
+    status_alert: "Cảnh báo trạng thái GDT",
+    amount_mismatch: "Lệch số tiền / VAT",
+    missing_in_ledger: "Thiếu trên sổ T-Tax",
+    missing_in_gdt: "Không thấy trên GDT"
+  }
+
+  const header = ws.addRow([
+    "STT",
+    "Kết quả đối chiếu",
+    "Ngày lập",
+    "Ký hiệu",
+    "Số HĐ",
+    "MST Đối tác",
+    "Tên đối tác",
+    "Tổng GDT (VND)",
+    "VAT GDT (VND)",
+    "Tổng Sổ (VND)",
+    "VAT Sổ (VND)",
+    "Chênh lệch Tổng",
+    "Trạng thái GDT",
+    "Ghi chú"
+  ])
+  styleHeaderRow(header)
+  report.items.forEach((it, idx) => {
+    const row = ws.addRow([
+      idx + 1,
+      statusVi[it.status] ?? it.status,
+      it.issuedDate,
+      it.symbol,
+      it.invoiceNumber,
+      it.taxCode,
+      it.counterpartyName,
+      it.gdtTotalVnd ?? "",
+      it.gdtVatVnd ?? "",
+      it.ledgerTotalVnd ?? "",
+      it.ledgerVatVnd ?? "",
+      it.diffTotalVnd,
+      it.gdtStatusLabel ?? "",
+      it.note
+    ])
+    setTextCell(row.getCell(4), it.symbol)
+    setTextCell(row.getCell(5), it.invoiceNumber)
+    setTextCell(row.getCell(6), it.taxCode)
+    for (const c of [8, 9, 10, 11, 12]) {
+      if (typeof row.getCell(c).value === "number") row.getCell(c).numFmt = "#,##0"
+    }
+  })
+  ws.columns = [
+    { width: 6 },
+    { width: 22 },
+    { width: 12 },
+    { width: 12 },
+    { width: 13 },
+    { width: 15 },
+    { width: 30 },
+    { width: 16 },
+    { width: 14 },
+    { width: 16 },
+    { width: 14 },
+    { width: 16 },
+    { width: 20 },
+    { width: 46 }
+  ]
+  return Buffer.from(await wb.xlsx.writeBuffer())
+}
+
+/**
+ * Generates Bank Statement Reconciliation Statement Excel workbook.
+ */
+export async function exportBankReconciliationExcelBuffer(params: {
+  workspaceName: string
+  workspaceTaxCode: string
+  rows: Array<{
+    bankCode: string
+    txDate: string
+    description: string
+    debitAmount: number
+    creditAmount: number
+    matchStatus: string
+    matchedInvoiceSummary: string
+    matchedTotalVnd: number
+  }>
+}): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook()
+  wb.creator = "T-Tax"
+  const ws = wb.addWorksheet("Doi chieu Sao ke NH")
+  ws.addRow([`ĐƠN VỊ: ${params.workspaceName}`, "", `MST: ${params.workspaceTaxCode}`]).font = { bold: true, size: 10, name: "Arial" }
+  ws.addRow(["BIÊN BẢN ĐỐI CHIẾU SAO KÊ NGÂN HÀNG ↔ HÓA ĐƠN / SỔ CÁI"]).font = { bold: true, size: 13, name: "Arial" }
+  ws.addRow([])
+  const header = ws.addRow(["STT", "Ngân hàng", "Ngày GD", "Nội dung chuyển khoản", "Tiền ra (Nợ)", "Tiền vào (Có)", "Trạng thái", "Chứng từ đối chiếu", "Số tiền đã khớp"])
+  styleHeaderRow(header)
+  params.rows.forEach((r, idx) => {
+    const row = ws.addRow([
+      idx + 1,
+      r.bankCode,
+      r.txDate,
+      r.description,
+      r.debitAmount,
+      r.creditAmount,
+      r.matchStatus === "matched" ? "Đã khớp" : r.matchStatus === "suggested" ? "Gợi ý khớp" : "Chưa khớp",
+      r.matchedInvoiceSummary,
+      r.matchedTotalVnd
+    ])
+    for (const c of [5, 6, 9]) row.getCell(c).numFmt = "#,##0"
+  })
+  ws.columns = [{ width: 6 }, { width: 10 }, { width: 12 }, { width: 44 }, { width: 16 }, { width: 16 }, { width: 14 }, { width: 32 }, { width: 16 }]
   return Buffer.from(await wb.xlsx.writeBuffer())
 }

@@ -354,6 +354,9 @@ export interface TaxAuditAnomaly {
     | "DUPLICATE_INVOICE_NO"
     | "DUPLICATE_PAYMENT_SUSPECT"
     | "NON_CASH_THRESHOLD_VIOLATION"
+    | "SAME_DAY_SPLIT_CASH_VIOLATION"
+    | "VAT_RATE_ARITHMETIC_MISMATCH"
+    | "FUTURE_DOCUMENT_DATE"
     | "VENDOR_CATEGORY_DRIFT"
     | "AMOUNT_SPIKE_ANOMALY"
     | "COUNTERPARTY_MST_RISK"
@@ -686,6 +689,165 @@ export interface VietnamTaxDeadlineItem {
   dueDateVi: string
   daysLeft: number
   status: "overdue" | "urgent" | "upcoming" | "ok"
-  targetTab: "vat" | "statements" | "hkd"
+  targetTab: "vat" | "statements" | "cit" | "hkd"
   note: string
+}
+
+export interface CitNonDeductibleItem {
+  transactionId: string
+  issuedAt: string
+  invoiceNumber: string
+  merchant: string
+  merchantTaxCode: string
+  preTaxAmountVnd: number
+  vatAmountVnd: number
+  reasons: string[]
+}
+
+export interface CitDeclaration03Report {
+  workspaceName: string
+  workspaceTaxCode: string
+  regime: AccountingRegime
+  fiscalYear: number
+  periodFromDmy: string
+  periodToDmy: string
+  periodLabel: string
+  citRatePct: number
+  // Official 03/TNDN boxes (TT 80/2021/TT-BTC)
+  a1AccountingProfitBeforeTaxVnd: number
+  b1TotalUpwardAdjustmentsVnd: number
+  b4AutoNonDeductibleExpensesVnd: number
+  b7ManualUpwardAdjustmentsVnd: number
+  b8TotalDownwardAdjustmentsVnd: number
+  b12NetTaxAdjustmentsVnd: number
+  b13TaxableIncomeBeforeLossVnd: number
+  c1TaxableIncomeVnd: number
+  c3aPriorLossCarryForwardVnd: number
+  c4AssessableIncomeVnd: number
+  c6CitPayableStandardVnd: number
+  c10TotalCitPayableVnd: number
+  eProvisionalCitPaidVnd: number
+  eProvisionalAutoFromLedgerVnd: number
+  gRemainingCitPayableVnd: number // >0 còn phải nộp, <0 nộp thừa
+  // Decree 91/2022 80% quarterly provisional check
+  required80PctProvisionalVnd: number
+  provisionalRatioPct: number
+  shortfall80PctVnd: number
+  compliant80PctRule: boolean
+  revenueNetVnd: number
+  citPostedIn821Vnd: number
+  nonDeductibleItems: CitNonDeductibleItem[]
+  rows: Array<{
+    code: string
+    name: string
+    formula?: string
+    amountVnd: number
+    isSubtotal?: boolean
+    isTotal?: boolean
+  }>
+}
+
+export interface HkdSectorBreakdownRow {
+  sectorCode: HkdTaxSectorCode
+  boxCode: "[28]" | "[29]" | "[30]" | "[31]"
+  label: string
+  accountCode: string
+  revenueVnd: number
+  vatRatePct: number
+  pitRatePct: number
+  vatTaxVnd: number
+  pitTaxVnd: number
+  totalTaxVnd: number
+  invoiceCount: number
+}
+
+export interface HkdDeclaration01CnkdReport {
+  workspaceName: string
+  workspaceTaxCode: string
+  periodLabel: string
+  taxPeriodType: "monthly" | "quarterly"
+  year: number
+  periodNumber: number
+  periodFromDmy: string
+  periodToDmy: string
+  primarySector: HkdTaxSectorCode
+  sectors: HkdSectorBreakdownRow[]
+  totalRevenueVnd: number // [32] Doanh thu
+  totalVatTaxVnd: number // [32] GTGT
+  totalPitTaxVnd: number // [32] TNCN
+  totalTaxPayableVnd: number // GTGT + TNCN
+  ytdRevenueVnd: number
+  annualExemptThresholdVnd: number // 500M VND (2026 threshold in DEFAULT_VN_LEGAL_RULES)
+  belowExemptThreshold: boolean
+  exemptProgressPct: number
+  cashRegisterThresholdVnd: number // 1B VND (NĐ 70/2025)
+  cashRegisterRequired: boolean
+  cashRegisterProgressPct: number
+  // Phụ lục 01-2/BK-HĐKD (Chi phí hoạt động SXKD trong kỳ)
+  expenseBreakdown: {
+    materialsVnd: number
+    laborVnd: number
+    utilitiesRentVnd: number
+    otherExpenseVnd: number
+    totalExpenseVnd: number
+  }
+  netOperatingMarginVnd: number
+  revenueInvoiceCount: number
+  expenseInvoiceCount: number
+  cashRegisterInvoiceCount: number
+}
+
+export type GdtReconciliationStatus =
+  | "matched"
+  | "status_alert"
+  | "amount_mismatch"
+  | "missing_in_ledger"
+  | "missing_in_gdt"
+
+export interface GdtReconciliationItem {
+  key: string
+  status: GdtReconciliationStatus
+  direction: TransactionDirection
+  taxCode: string
+  counterpartyName: string
+  symbol: string
+  invoiceNumber: string
+  issuedDate: string
+  gdtPreTaxVnd?: number
+  gdtVatVnd?: number
+  gdtTotalVnd?: number
+  gdtTthai?: number
+  gdtStatusLabel?: string
+  ledgerTransactionId?: string
+  ledgerPreTaxVnd?: number
+  ledgerVatVnd?: number
+  ledgerTotalVnd?: number
+  diffTotalVnd: number
+  diffVatVnd: number
+  note: string
+}
+
+export interface GdtReconciliationReport {
+  reconciledAt: string
+  direction: TransactionDirection
+  source: "gdt_portal" | "gdt_file"
+  gdtCount: number
+  ledgerCount: number
+  summary: {
+    matched: number
+    statusAlert: number
+    amountMismatch: number
+    missingInLedger: number
+    missingInGdt: number
+    missingInLedgerVatVnd: number
+    missingInLedgerTotalVnd: number
+    riskVatVnd: number
+  }
+  items: GdtReconciliationItem[]
+}
+
+export interface BankRowIntent {
+  kind: "bank_fee" | "interest" | "cash_transfer" | "tax_payment" | "payroll" | "other"
+  label: string
+  suggestedCounterAccount?: string
 }

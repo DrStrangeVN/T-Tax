@@ -59,6 +59,11 @@ test("Web: protected API, token session, exports, responsive accounting pages an
       const s08Res = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "bank_s08", workspaceId: wsId }) })
       const xmlRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "vat01_xml", workspaceId: wsId, ct37AdjustDecreaseVnd: 100000 }) })
       const xmlText = await xmlRes.text()
+      const citXmlRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "cit03_xml", workspaceId: wsId }) })
+      const citXmlText = await citXmlRes.text()
+      const citXlsxRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "cit03_excel", workspaceId: wsId }) })
+      const hkdXmlRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "hkd01_xml", workspaceId: wsId }) })
+      const hkdXmlText = await hkdXmlRes.text()
       return {
         status: response.status,
         size: (await response.arrayBuffer()).byteLength,
@@ -70,7 +75,13 @@ test("Web: protected API, token session, exports, responsive accounting pages an
         s08Size: (await s08Res.arrayBuffer()).byteLength,
         xmlStatus: xmlRes.status,
         xmlHasHeader: xmlText.includes("<HSoThueDTu"),
-        xmlHasBounds: xmlText.includes("<kyKKhaiTuNgay>") && xmlText.includes("<kyKKhaiDenNgay>") && xmlText.includes("<ct37>100000</ct37>")
+        xmlHasBounds: xmlText.includes("<kyKKhaiTuNgay>") && xmlText.includes("<kyKKhaiDenNgay>") && xmlText.includes("<ct37>100000</ct37>"),
+        citXmlStatus: citXmlRes.status,
+        citXmlValid: citXmlText.includes("<maTKhai>892</maTKhai>"),
+        citXlsxStatus: citXlsxRes.status,
+        citXlsxSize: (await citXlsxRes.arrayBuffer()).byteLength,
+        hkdXmlStatus: hkdXmlRes.status,
+        hkdXmlValid: hkdXmlText.includes("<maTKhai>473</maTKhai>")
       }
     }, ws)
     expect(result.status).toBe(200)
@@ -84,6 +95,12 @@ test("Web: protected API, token session, exports, responsive accounting pages an
     expect(result.xmlStatus).toBe(200)
     expect(result.xmlHasHeader).toBe(true)
     expect(result.xmlHasBounds).toBe(true)
+    expect(result.citXmlStatus).toBe(200)
+    expect(result.citXmlValid).toBe(true)
+    expect(result.citXlsxStatus).toBe(200)
+    expect(result.citXlsxSize).toBeGreaterThan(1000)
+    expect(result.hkdXmlStatus).toBe(200)
+    expect(result.hkdXmlValid).toBe(true)
     await page.locator('[data-nav="converter"]').click()
     await page.locator("summary").filter({ hasText: "PDF / Ảnh" }).click()
     const input = page.getByLabel("Chọn tài liệu trích xuất")
