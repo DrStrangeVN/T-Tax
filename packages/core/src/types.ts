@@ -723,11 +723,13 @@ export interface CitDeclaration03Report {
   b13TaxableIncomeBeforeLossVnd: number
   c1TaxableIncomeVnd: number
   c3aPriorLossCarryForwardVnd: number
+  priorLossRequestedVnd?: number
   c4AssessableIncomeVnd: number
   c6CitPayableStandardVnd: number
   c10TotalCitPayableVnd: number
   eProvisionalCitPaidVnd: number
   eProvisionalAutoFromLedgerVnd: number
+  provisionalUsesManualOverride?: boolean
   gRemainingCitPayableVnd: number // >0 còn phải nộp, <0 nộp thừa
   // Decree 91/2022 80% quarterly provisional check
   required80PctProvisionalVnd: number
@@ -736,6 +738,7 @@ export interface CitDeclaration03Report {
   compliant80PctRule: boolean
   revenueNetVnd: number
   citPostedIn821Vnd: number
+  capitalizedNonCashExcludedCount?: number
   nonDeductibleItems: CitNonDeductibleItem[]
   rows: Array<{
     code: string

@@ -18,6 +18,7 @@ export function CitDeclarationTab({ workspace, range, onToast }: CitDeclarationT
   const [citRatePct, setCitRatePct] = useState<number>(20)
   const [priorLoss, setPriorLoss] = useState<number>(0)
   const [provisionalPaid, setProvisionalPaid] = useState<number>(0)
+  const [provisionalEdited, setProvisionalEdited] = useState<boolean>(false)
   const [manualUp, setManualUp] = useState<number>(0)
   const [manualDown, setManualDown] = useState<number>(0)
 
@@ -28,8 +29,9 @@ export function CitDeclarationTab({ workspace, range, onToast }: CitDeclarationT
       const res = await transport.getCitDeclaration03(workspace.id, range)
       setReport(res)
       setCitRatePct(res.citRatePct)
-      setPriorLoss(res.c3aPriorLossCarryForwardVnd)
+      setPriorLoss(res.priorLossRequestedVnd ?? res.c3aPriorLossCarryForwardVnd)
       setProvisionalPaid(res.eProvisionalCitPaidVnd)
+      setProvisionalEdited(Boolean(res.provisionalUsesManualOverride))
       setManualUp(res.b7ManualUpwardAdjustmentsVnd)
       setManualDown(res.b8TotalDownwardAdjustmentsVnd)
     } catch (err) {
@@ -47,21 +49,32 @@ export function CitDeclarationTab({ workspace, range, onToast }: CitDeclarationT
     ...range,
     citRatePct,
     priorLossCarryForwardVnd: Math.max(0, Math.round(priorLoss || 0)),
-    provisionalCitPaidVnd: Math.max(0, Math.round(provisionalPaid || 0)),
+    ...(provisionalEdited ? { provisionalCitPaidVnd: Math.max(0, Math.round(provisionalPaid || 0)) } : {}),
     manualUpwardAdjustmentVnd: Math.max(0, Math.round(manualUp || 0)),
     manualDownwardAdjustmentVnd: Math.max(0, Math.round(manualDown || 0))
   }
 
-  const handleSaveParams = async (overrideRate?: number) => {
+  const handleSaveParams = async (overrideRate?: number, resetProvisionalToAuto = false) => {
     if (!transport.getCitDeclaration03) return
     setLoading(true)
     try {
       const res = await transport.getCitDeclaration03(workspace.id, {
         ...currentParams,
-        citRatePct: overrideRate ?? citRatePct
+        citRatePct: overrideRate ?? citRatePct,
+        persistSettings: true,
+        ...(resetProvisionalToAuto ? { resetProvisionalToAuto: true, provisionalCitPaidVnd: undefined } : {})
       })
       setReport(res)
-      onToast("Đã cập nhật chỉ tiêu Quyết toán Thuế TNDN 03/TNDN.", "ok")
+      setCitRatePct(res.citRatePct)
+      setPriorLoss(res.priorLossRequestedVnd ?? res.c3aPriorLossCarryForwardVnd)
+      setProvisionalPaid(res.eProvisionalCitPaidVnd)
+      setProvisionalEdited(Boolean(res.provisionalUsesManualOverride))
+      onToast(
+        resetProvisionalToAuto
+          ? "Đã đồng bộ lại Thuế TNDN tạm nộp [E] từ sổ cái TK 3334."
+          : "Đã cập nhật chỉ tiêu Quyết toán Thuế TNDN 03/TNDN.",
+        "ok"
+      )
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Không thể cập nhật 03/TNDN", "err")
     } finally {
@@ -217,10 +230,25 @@ export function CitDeclarationTab({ workspace, range, onToast }: CitDeclarationT
           />
         </div>
         <div>
-          <label className="block text-[10.5px] text-[var(--muted)] mb-1">[E] Đã tạm nộp 4 quý</label>
+          <div className="flex items-center justify-between gap-1 mb-1">
+            <label className="block text-[10.5px] text-[var(--muted)]">[E] Đã tạm nộp 4 quý</label>
+            {report?.provisionalUsesManualOverride && (
+              <button
+                type="button"
+                onClick={() => void handleSaveParams(undefined, true)}
+                className="text-[10px] text-[var(--cyan)] hover:underline"
+                title="Quay lại lấy tự động từ bút toán Nợ 3334 / Có 111, 112"
+              >
+                Theo 3334
+              </button>
+            )}
+          </div>
           <MoneyInput
             value={provisionalPaid}
-            onChange={setProvisionalPaid}
+            onChange={(val) => {
+              setProvisionalPaid(val)
+              setProvisionalEdited(true)
+            }}
             className="w-full h-8 px-2 rounded-[8px] bg-[var(--raised)] border border-[var(--line)] text-[12px] tnum"
           />
         </div>
@@ -315,6 +343,11 @@ export function CitDeclarationTab({ workspace, range, onToast }: CitDeclarationT
             </span>
             <span className="text-[11.5px] font-semibold tnum text-[var(--amber)]">
               Tổng cộng: {formatMoney(report.b4AutoNonDeductibleExpensesVnd)}
+              {(report.capitalizedNonCashExcludedCount ?? 0) > 0 && (
+                <span className="ml-2 font-normal text-[10.5px] text-[var(--muted)]">
+                  (đã tách riêng {report.capitalizedNonCashExcludedCount} chứng từ vốn hóa 15x/21x/24x khỏi P&amp;L)
+                </span>
+              )}
             </span>
           </div>
           {report.nonDeductibleItems.length === 0 ? (

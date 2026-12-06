@@ -377,6 +377,7 @@ export const bankStatements = sqliteTable(
     creditAmount: integer("credit_amount").notNull().default(0),
     balanceAmount: integer("balance_amount"),
     matchedTransactionId: text("matched_transaction_id").references(() => transactions.id, { onDelete: "set null" }),
+    suggestedBatchTxIdsJson: text("suggested_batch_tx_ids_json"),
     matchConfidence: real("match_confidence"),
     matchStatus: text("match_status").notNull().default("unmatched"),
     createdAt: text("created_at").notNull().default(sql`(CURRENT_TIMESTAMP)`)

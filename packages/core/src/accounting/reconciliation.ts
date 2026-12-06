@@ -2,6 +2,7 @@ import ExcelJS from "exceljs"
 import { parse as parseCsvString } from "@fast-csv/parse"
 import { differenceInCalendarDays, parseISO } from "date-fns"
 import type { BankRowIntent } from "../types.js"
+import { extractExcelRowCells, parseVietnamMoney } from "./tax-declarations.js"
 
 export interface ParsedBankRow {
   txDate: string
@@ -47,11 +48,23 @@ export function classifyBankRowIntent(row: Pick<ParsedBankRow, "description" | "
     if (/(PHI CHUYEN|PHI QL|PHI QUAN LY|PHI DUY TRI|SMS BANKING|PHI DICH VU|CHARGE|SERVICE FEE|VAT PHI|THU PHI)/.test(d)) {
       return { kind: "bank_fee", label: "Phí ngân hàng", suggestedCounterAccount: "6425" }
     }
-    if (/(NOP THUE|NSNN|KHO BAC|KBNN|THUE GTGT|THUE TNDN|THUE TNCN|MON BAI)/.test(d)) {
-      return { kind: "tax_payment", label: "Nộp thuế NSNN", suggestedCounterAccount: "3331" }
+    if (/(THUE TNDN|TAM NOP TNDN|QUYET TOAN TNDN)/.test(d)) {
+      return { kind: "tax_payment", label: "Nộp thuế TNDN (TK 3334)", suggestedCounterAccount: "3334" }
     }
-    if (/(CHI LUONG|TRA LUONG|PAYROLL|SALARY|BHXH|BAO HIEM XA HOI)/.test(d)) {
-      return { kind: "payroll", label: "Chi lương / BHXH", suggestedCounterAccount: "334" }
+    if (/(THUE TNCN|KH?AU TRU TNCN)/.test(d)) {
+      return { kind: "tax_payment", label: "Nộp thuế TNCN (TK 3335)", suggestedCounterAccount: "3335" }
+    }
+    if (/(MON BAI|LE PHI MON BAI)/.test(d)) {
+      return { kind: "tax_payment", label: "Lệ phí môn bài (TK 3338)", suggestedCounterAccount: "3338" }
+    }
+    if (/(NOP THUE|NSNN|KHO BAC|KBNN|THUE GTGT)/.test(d)) {
+      return { kind: "tax_payment", label: "Nộp thuế GTGT / NSNN (TK 3331)", suggestedCounterAccount: "3331" }
+    }
+    if (/(BHXH|BAO HIEM XA HOI|BHYT|BHTN)/.test(d)) {
+      return { kind: "payroll", label: "Nộp BHXH / BHYT (TK 3383)", suggestedCounterAccount: "3383" }
+    }
+    if (/(CHI LUONG|TRA LUONG|PAYROLL|SALARY)/.test(d)) {
+      return { kind: "payroll", label: "Chi lương nhân viên (TK 334)", suggestedCounterAccount: "334" }
     }
     if (/(RUT TIEN MAT|RUT QUY|CASH WITHDRAW)/.test(d)) {
       return { kind: "cash_transfer", label: "Rút tiền mặt về quỹ", suggestedCounterAccount: "1111" }
@@ -79,16 +92,16 @@ function normalizeDateCell(raw: string): string {
 }
 
 function parseMoneyCell(raw: unknown): number {
-  if (typeof raw === "number") return Math.round(Math.abs(raw))
-  const s = String(raw ?? "").replace(/[^\d.-]/g, "")
-  if (!s) return 0
-  const n = Number(s)
-  return Number.isFinite(n) ? Math.round(Math.abs(n)) : 0
+  return Math.abs(parseVietnamMoney(raw))
 }
 
 function detectColumn(headers: string[], candidates: string[]): number {
   const normalized = headers.map((h) => h.toLowerCase().trim())
-  return normalized.findIndex((h) => candidates.some((c) => h.includes(c)))
+  for (const c of candidates) {
+    const idx = normalized.findIndex((h) => h.includes(c))
+    if (idx >= 0) return idx
+  }
+  return -1
 }
 
 export async function parseBankStatementBuffer(
@@ -102,8 +115,9 @@ export async function parseBankStatementBuffer(
     await wb.xlsx.load(buffer as never)
     const sheet = wb.worksheets[0]
     if (!sheet) return []
+    const colCount = sheet.columnCount
     sheet.eachRow((row) => {
-      const vals = (row.values as unknown[]).slice(1).map((v) => String(v ?? "").trim())
+      const vals = extractExcelRowCells(row, colCount)
       if (vals.some(Boolean)) rows.push(vals)
     })
   } else {
@@ -259,24 +273,34 @@ export function matchBankRowsToTransactions(
         arr.push(tx)
         byVendor.set(vKey, arr)
       }
-      let batchHit: { ids: string[]; vendor: string; diff: number } | null = null
+      let bestBatch: { ids: string[]; vendor: string; diff: number; confidence: number } | null = null
+      const dateProximity = (issuedAt?: string | null) => {
+        if (!issuedAt) return 365
+        try {
+          return Math.abs(differenceInCalendarDays(parseISO(row.txDate), parseISO(issuedAt)))
+        } catch {
+          return 365
+        }
+      }
       for (const [vendor, group] of byVendor) {
         if (group.length < 2) continue
-        const candidates = group.slice(0, 10)
+        const candidates = [...group].sort((a, b) => dateProximity(a.issuedAt) - dateProximity(b.issuedAt)).slice(0, 12)
+        const hasVendorToken =
+          vendor.length >= 4 && descUpper.includes(vendor.slice(0, Math.min(10, vendor.length)))
         // Check pairs and triples summing to bankAmt within 10,000 VND tolerance
+        let vendorHit: { ids: string[]; diff: number } | null = null
         outer: for (let i = 0; i < candidates.length; i++) {
           for (let j = i + 1; j < candidates.length; j++) {
             const sum2 = candidates[i]!.totalAmount + candidates[j]!.totalAmount
             if (Math.abs(sum2 - bankAmt) <= 10_000) {
-              batchHit = { ids: [candidates[i]!.id, candidates[j]!.id], vendor, diff: Math.abs(sum2 - bankAmt) }
+              vendorHit = { ids: [candidates[i]!.id, candidates[j]!.id], diff: Math.abs(sum2 - bankAmt) }
               break outer
             }
             for (let k = j + 1; k < candidates.length; k++) {
               const sum3 = sum2 + candidates[k]!.totalAmount
               if (Math.abs(sum3 - bankAmt) <= 10_000) {
-                batchHit = {
+                vendorHit = {
                   ids: [candidates[i]!.id, candidates[j]!.id, candidates[k]!.id],
-                  vendor,
                   diff: Math.abs(sum3 - bankAmt)
                 }
                 break outer
@@ -284,19 +308,23 @@ export function matchBankRowsToTransactions(
             }
           }
         }
-        if (batchHit) break
+        if (vendorHit) {
+          const conf = Number(Math.min(0.95, (vendorHit.diff === 0 ? 0.82 : 0.72) + (hasVendorToken ? 0.1 : 0)).toFixed(2))
+          if (!bestBatch || conf > bestBatch.confidence || (conf === bestBatch.confidence && vendorHit.diff < bestBatch.diff)) {
+            bestBatch = { ids: vendorHit.ids, vendor, diff: vendorHit.diff, confidence: conf }
+          }
+        }
       }
-      if (batchHit) {
-        for (const id of batchHit.ids) usedTxIds.add(id)
-        const hasVendorToken =
-          batchHit.vendor.length >= 4 && descUpper.includes(batchHit.vendor.slice(0, Math.min(10, batchHit.vendor.length)))
-        const conf = Number(Math.min(0.95, (batchHit.diff === 0 ? 0.82 : 0.72) + (hasVendorToken ? 0.1 : 0)).toFixed(2))
+      if (bestBatch) {
+        const orderIdx = new Map(transactions.map((t, i) => [t.id, i]))
+        const orderedIds = [...bestBatch.ids].sort((a, b) => (orderIdx.get(a) ?? 0) - (orderIdx.get(b) ?? 0))
+        for (const id of orderedIds) usedTxIds.add(id)
         suggestions.push({
           bankRowIndex: idx,
-          transactionId: batchHit.ids[0]!,
-          batchTransactionIds: batchHit.ids,
-          confidence: conf,
-          reason: `Thanh toán gộp ${batchHit.ids.length} hóa đơn cùng đối tác (${batchHit.diff === 0 ? "khớp chính xác" : `lệch ${batchHit.diff.toLocaleString("vi-VN")}₫`})`
+          transactionId: orderedIds[0]!,
+          batchTransactionIds: orderedIds,
+          confidence: bestBatch.confidence,
+          reason: `Thanh toán gộp ${orderedIds.length} hóa đơn cùng đối tác (${bestBatch.diff === 0 ? "khớp chính xác" : `lệch ${bestBatch.diff.toLocaleString("vi-VN")}₫`})`
         })
       }
     }

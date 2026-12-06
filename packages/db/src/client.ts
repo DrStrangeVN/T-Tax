@@ -324,6 +324,7 @@ CREATE TABLE IF NOT EXISTS bank_statements (
   credit_amount INTEGER NOT NULL DEFAULT 0,
   balance_amount INTEGER,
   matched_transaction_id TEXT REFERENCES transactions(id) ON DELETE SET NULL,
+  suggested_batch_tx_ids_json TEXT,
   match_confidence REAL,
   match_status TEXT NOT NULL DEFAULT 'unmatched',
   created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
@@ -481,6 +482,10 @@ export function openTTaxDatabase(dbPath: string): DatabaseConnection {
   const wsCols = sqlite.prepare("PRAGMA table_info(workspaces)").all() as Array<{ name: string }>
   if (!wsCols.some((c) => c.name === "lock_date")) {
     sqlite.exec("ALTER TABLE workspaces ADD COLUMN lock_date TEXT")
+  }
+  const bsCols = sqlite.prepare("PRAGMA table_info(bank_statements)").all() as Array<{ name: string }>
+  if (!bsCols.some((c) => c.name === "suggested_batch_tx_ids_json")) {
+    sqlite.exec("ALTER TABLE bank_statements ADD COLUMN suggested_batch_tx_ids_json TEXT")
   }
   const db = drizzle(sqlite, { schema })
   seedLegalRules(db)

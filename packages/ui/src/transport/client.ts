@@ -250,6 +250,8 @@ export interface TTaxTransport {
       provisionalCitPaidVnd?: number
       manualUpwardAdjustmentVnd?: number
       manualDownwardAdjustmentVnd?: number
+      persistSettings?: boolean
+      resetProvisionalToAuto?: boolean
     }
   ) => Promise<CitDeclaration03Report>
   exportHtkk03TndnXml?: (
@@ -283,6 +285,7 @@ export interface TTaxTransport {
       dateTo?: string
       primarySector?: HkdTaxSectorCode
       annualExemptThresholdVnd?: number
+      persistSettings?: boolean
     }
   ) => Promise<HkdDeclaration01CnkdReport>
   exportHtkk01CnkdXml?: (
@@ -311,7 +314,7 @@ export interface TTaxTransport {
   autoConfirmHighConfidenceBankMatches?: (
     workspaceId: string,
     minConfidence?: number
-  ) => Promise<{ confirmed: number; skippedLocked: number; minConfidence: number }>
+  ) => Promise<{ confirmed: number; confirmedInvoices?: number; skippedLocked: number; minConfidence: number }>
   exportBankReconciliationExcel?: (
     workspaceId: string
   ) => Promise<{ savedPath?: string; canceled?: boolean }>

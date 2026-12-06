@@ -90,6 +90,13 @@ interface BankStmtRow {
     issuedAt: string | null
     totalAmount: number
   } | null
+  suggestedBatchTransactions?: Array<{
+    id: string
+    merchant: string | null
+    invoiceNumber: string | null
+    issuedAt: string | null
+    totalAmount: number
+  }>
   matches?: BankMatchItem[]
   matchedTotalVnd?: number
   intent?: BankRowIntent
@@ -445,7 +452,8 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
       const updated = await transport.getHkdDeclaration01Cnkd(workspace.id, {
         ...range,
         primarySector: overrideSector ?? hkdSector,
-        annualExemptThresholdVnd: Math.max(0, Math.round(hkdExemptInput || 0))
+        annualExemptThresholdVnd: Math.max(0, Math.round(hkdExemptInput || 0)),
+        persistSettings: true
       })
       setHkdReport(updated)
       onToast("Đã cập nhật Tờ khai Hộ kinh doanh 01/CNKD.", "ok")
@@ -462,8 +470,12 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
         onToast("Không có dòng gợi ý độ tin cậy ≥ 85% cần xác nhận tự động.", "warn")
       } else {
         onRefreshCounts?.()
+        const invDetail =
+          res.confirmedInvoices && res.confirmedInvoices > res.confirmed
+            ? ` (${res.confirmedInvoices} hóa đơn gồm thanh toán gộp)`
+            : ""
         onToast(
-          `Đã tự động khớp ${res.confirmed} dòng sao kê độ tin cậy ≥ 85%${res.skippedLocked > 0 ? ` (bỏ qua ${res.skippedLocked} dòng đã khóa sổ)` : ""}.`,
+          `Đã tự động khớp ${res.confirmed} dòng sao kê${invDetail} độ tin cậy ≥ 85%${res.skippedLocked > 0 ? ` (bỏ qua ${res.skippedLocked} dòng đã khóa sổ)` : ""}.`,
           "ok"
         )
         loadAll()
@@ -609,7 +621,14 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
   }
 
   const handleConfirmMatch = async (stmtId: string, txId: string) => {
-    await handleAddBankMatch(stmtId, txId)
+    try {
+      await transport.confirmBankMatch(workspace.id, stmtId, txId)
+      onRefreshCounts?.()
+      onToast("Đã xác nhận đối chiếu thanh toán!", "ok")
+      loadAll()
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi xác nhận đối chiếu sao kê", "err")
+    }
   }
 
   const handleUnmatch = async (stmtId: string, txId?: string) => {
@@ -1829,6 +1848,44 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
                               </div>
                             </div>
                           ))}
+                        </div>
+                      </div>
+                    ) : selectedStmt.suggestedBatchTransactions && selectedStmt.suggestedBatchTransactions.length > 1 ? (
+                      <div className="p-3 rounded-[11px] border border-[var(--line2)] bg-[var(--raised)] space-y-2 shrink-0">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-[var(--text)]">
+                            Gợi ý khớp gộp {selectedStmt.suggestedBatchTransactions.length} hóa đơn (1-N)
+                          </span>
+                          <span className="tnum text-[var(--cyan)] font-semibold">
+                            {formatMoney(selectedStmt.suggestedBatchTransactions.reduce((s, x) => s + x.totalAmount, 0))}
+                          </span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {selectedStmt.suggestedBatchTransactions.map((tx) => (
+                            <div key={tx.id} className="flex items-center justify-between gap-2 text-[11.5px] py-1 border-t border-[var(--line)]">
+                              <div className="min-w-0">
+                                <div className="font-medium truncate">{tx.merchant || "—"}</div>
+                                <div className="text-[10.5px] text-[var(--muted)] tnum">
+                                  HĐ {tx.invoiceNumber || "—"} · {formatDateVi(tx.issuedAt)}
+                                </div>
+                              </div>
+                              <span className="tnum font-semibold text-[var(--cyan)] shrink-0">{formatMoney(tx.totalAmount)}</span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmMatch(selectedStmt.id, selectedStmt.suggestedBatchTransactions![0]!.id)}
+                            className="pb"
+                          >
+                            <CheckCircle2 size={13} />
+                            <span>Xác nhận khớp gộp ({selectedStmt.suggestedBatchTransactions.length} HĐ)</span>
+                          </button>
+                          <button type="button" onClick={() => handleUnmatch(selectedStmt.id)} className="gb text-[var(--rose)]">
+                            <Unlink size={13} />
+                            <span>Bỏ qua</span>
+                          </button>
                         </div>
                       </div>
                     ) : selectedStmt.matchedTransaction ? (

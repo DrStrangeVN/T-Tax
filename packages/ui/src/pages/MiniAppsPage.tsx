@@ -259,6 +259,51 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
     }
   }
 
+  const formatGdtSym = (tmpl: string | number, sym: string) => {
+    const s = String(sym ?? "").trim().toUpperCase()
+    const t = String(tmpl ?? "").trim()
+    if (t && s.startsWith(t) && /^[1-6][CK]\d{2}[A-Z]{3}$/.test(s)) return s
+    return `${t}${s}`.trim()
+  }
+
+  const handleGdtDownloadMissingOnly = async () => {
+    if (!gdtToken || !gdtInvoices.length || !gdtReconcileReport) return
+    const normSym = (tmpl: string | number | undefined, sym: string | undefined) => {
+      const s = String(sym ?? "").trim().toUpperCase().replace(/\s+/g, "")
+      const t = String(tmpl ?? "").trim()
+      if (t && s.startsWith(t) && s.length === t.length + 6) return s.slice(t.length)
+      if (/^[1-6][CK]\d{2}[A-Z]{3}$/.test(s)) return s.slice(1)
+      return s
+    }
+    const missingKeys = new Set(
+      gdtReconcileReport.items.filter((it) => it.status === "missing_in_ledger").map((it) => it.key)
+    )
+    const targetInvoices = gdtInvoices.filter((inv) => {
+      const cp = (gdtCreds.direction === "input" ? inv.nbmst : inv.nmmst ?? "").trim()
+      const sym = normSym(inv.khmshdon, inv.khhdon)
+      const no = String(inv.shdon ?? "").replace(/^0+/, "") || "0"
+      return missingKeys.has(`${cp}|${sym}|${no}`)
+    })
+    if (targetInvoices.length === 0) {
+      onToast("Không có hóa đơn thiếu trên sổ cần tải từ Cổng Thuế.", "warn")
+      return
+    }
+    setGdtBusy(true)
+    try {
+      const res = await transport.gdtDownloadAndIngest({
+        workspaceId: workspace.id,
+        token: gdtToken,
+        invoices: targetInvoices
+      })
+      onRefreshCounts()
+      onToast(`Đã tải riêng và nạp ${res.imported}/${targetInvoices.length} hóa đơn XML thiếu trên sổ vào Hộp thư AI.`, "ok")
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi tải riêng XML thiếu từ Cổng Thuế", "err")
+    } finally {
+      setGdtBusy(false)
+    }
+  }
+
   const handleExportGdtReconcile = async () => {
     if (!gdtReconcileReport || !transport.exportGdtReconciliationExcel) return
     try {
@@ -811,7 +856,7 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
                     <div key={inv.id} className="py-2 flex items-center justify-between gap-2">
                       <div>
                         <div className="font-medium">{inv.nbten} ({inv.nbmst})</div>
-                        <div className="text-[11px] text-[var(--dim)] tnum">{inv.khmshdon}{inv.khhdon} · Số {inv.shdon}</div>
+                        <div className="text-[11px] text-[var(--dim)] tnum">{formatGdtSym(inv.khmshdon, inv.khhdon)} · Số {inv.shdon}</div>
                       </div>
                       <span className="font-semibold tnum">{formatMoney(inv.tgtttbso)}</span>
                     </div>
@@ -837,10 +882,18 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
                       <strong className="text-[var(--rose)]">{formatMoney(gdtReconcileReport.summary.riskVatVnd)}</strong>
                     </div>
                   </div>
-                  <button type="button" onClick={() => void handleExportGdtReconcile()} className="pb">
-                    <Download size={13} />
-                    <span>Xuất Báo cáo Đối chiếu Excel</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {gdtToken && gdtInvoices.length > 0 && gdtReconcileReport.summary.missingInLedger > 0 && (
+                      <button type="button" onClick={() => void handleGdtDownloadMissingOnly()} disabled={gdtBusy} className="gb hl">
+                        <Download size={13} />
+                        <span>Tải riêng {gdtReconcileReport.summary.missingInLedger} XML thiếu trên sổ</span>
+                      </button>
+                    )}
+                    <button type="button" onClick={() => void handleExportGdtReconcile()} className="pb">
+                      <Download size={13} />
+                      <span>Xuất Báo cáo Đối chiếu Excel</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11.5px]">

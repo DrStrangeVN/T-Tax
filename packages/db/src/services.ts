@@ -978,9 +978,22 @@ export class TTaxService {
         .where(and(eq(schema.bankStatementMatches.workspaceId, workspaceId), eq(schema.bankStatementMatches.transactionId, txId)))
         .run()
       tx.update(schema.bankStatements)
-        .set({ matchedTransactionId: null, matchStatus: "unmatched", matchConfidence: null })
+        .set({ matchedTransactionId: null, suggestedBatchTxIdsJson: null, matchStatus: "unmatched", matchConfidence: null })
         .where(and(eq(schema.bankStatements.workspaceId, workspaceId), eq(schema.bankStatements.matchedTransactionId, txId)))
         .run()
+      const batchStmts = tx
+        .select({ id: schema.bankStatements.id, suggestedBatchTxIdsJson: schema.bankStatements.suggestedBatchTxIdsJson })
+        .from(schema.bankStatements)
+        .where(and(eq(schema.bankStatements.workspaceId, workspaceId), eq(schema.bankStatements.matchStatus, "suggested")))
+        .all()
+      for (const bs of batchStmts) {
+        if (bs.suggestedBatchTxIdsJson && bs.suggestedBatchTxIdsJson.includes(txId)) {
+          tx.update(schema.bankStatements)
+            .set({ matchedTransactionId: null, suggestedBatchTxIdsJson: null, matchStatus: "unmatched", matchConfidence: null })
+            .where(eq(schema.bankStatements.id, bs.id))
+            .run()
+        }
+      }
       for (const m of affectedMatches) {
         this.syncBankStatementSummaryInTx(tx, workspaceId, m.statementId)
       }
@@ -1867,9 +1880,29 @@ export class TTaxService {
         .where(and(eq(schema.bankStatementMatches.workspaceId, workspaceId), inArray(schema.bankStatementMatches.transactionId, ids)))
         .run()
       tx.update(schema.bankStatements)
-        .set({ matchedTransactionId: null, matchStatus: "unmatched", matchConfidence: null })
+        .set({ matchedTransactionId: null, suggestedBatchTxIdsJson: null, matchStatus: "unmatched", matchConfidence: null })
         .where(and(eq(schema.bankStatements.workspaceId, workspaceId), inArray(schema.bankStatements.matchedTransactionId, ids)))
         .run()
+      const batchStmts = tx
+        .select({ id: schema.bankStatements.id, suggestedBatchTxIdsJson: schema.bankStatements.suggestedBatchTxIdsJson })
+        .from(schema.bankStatements)
+        .where(and(eq(schema.bankStatements.workspaceId, workspaceId), eq(schema.bankStatements.matchStatus, "suggested")))
+        .all()
+      const deletedIdSet = new Set(ids)
+      for (const bs of batchStmts) {
+        if (!bs.suggestedBatchTxIdsJson) continue
+        try {
+          const parsedIds = JSON.parse(bs.suggestedBatchTxIdsJson) as string[]
+          if (Array.isArray(parsedIds) && parsedIds.some((id) => deletedIdSet.has(id))) {
+            tx.update(schema.bankStatements)
+              .set({ matchedTransactionId: null, suggestedBatchTxIdsJson: null, matchStatus: "unmatched", matchConfidence: null })
+              .where(eq(schema.bankStatements.id, bs.id))
+              .run()
+          }
+        } catch {
+          // ignore
+        }
+      }
       for (const m of affectedMatches) {
         this.syncBankStatementSummaryInTx(tx, workspaceId, m.statementId)
       }
@@ -2789,17 +2822,20 @@ export class TTaxService {
       provisionalCitPaidVnd?: number
       manualUpwardAdjustmentVnd?: number
       manualDownwardAdjustmentVnd?: number
+      persistSettings?: boolean
+      resetProvisionalToAuto?: boolean
     } = {}
   ): CitDeclaration03Report {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
     if (!ws) throw new Error("Workspace không tồn tại.")
     const settingsMap = this.getSettings(workspaceId)
+    const shouldPersist = opts.persistSettings === true
 
     let citRatePct = opts.citRatePct
     if (citRatePct === undefined) {
       const saved = Number(settingsMap.cit_rate_pct ?? 20)
       citRatePct = Number.isFinite(saved) && saved > 0 ? saved : 20
-    } else if (Number.isFinite(citRatePct) && citRatePct > 0 && citRatePct <= 50) {
+    } else if (shouldPersist && Number.isFinite(citRatePct) && citRatePct > 0 && citRatePct <= 50) {
       this.setSetting(workspaceId, "cit_rate_pct", String(citRatePct), "Thuế suất TNDN áp dụng (%)")
     }
 
@@ -2807,7 +2843,7 @@ export class TTaxService {
     if (priorLoss === undefined) {
       const saved = Number(settingsMap.cit_prior_loss_vnd ?? 0)
       priorLoss = Number.isFinite(saved) && saved > 0 ? Math.round(saved) : 0
-    } else if (Number.isFinite(priorLoss) && priorLoss >= 0) {
+    } else if (shouldPersist && Number.isFinite(priorLoss) && priorLoss >= 0) {
       this.setSetting(workspaceId, "cit_prior_loss_vnd", String(Math.round(priorLoss)), "Lỗ từ các năm trước chuyển sang [C3a]")
     }
 
@@ -2815,7 +2851,7 @@ export class TTaxService {
     if (manualUp === undefined) {
       const saved = Number(settingsMap.cit_manual_upward_vnd ?? 0)
       manualUp = Number.isFinite(saved) && saved > 0 ? Math.round(saved) : 0
-    } else if (Number.isFinite(manualUp) && manualUp >= 0) {
+    } else if (shouldPersist && Number.isFinite(manualUp) && manualUp >= 0) {
       this.setSetting(workspaceId, "cit_manual_upward_vnd", String(Math.round(manualUp)), "Điều chỉnh tăng lợi nhuận trước thuế khác [B7]")
     }
 
@@ -2823,7 +2859,7 @@ export class TTaxService {
     if (manualDown === undefined) {
       const saved = Number(settingsMap.cit_manual_downward_vnd ?? 0)
       manualDown = Number.isFinite(saved) && saved > 0 ? Math.round(saved) : 0
-    } else if (Number.isFinite(manualDown) && manualDown >= 0) {
+    } else if (shouldPersist && Number.isFinite(manualDown) && manualDown >= 0) {
       this.setSetting(workspaceId, "cit_manual_downward_vnd", String(Math.round(manualDown)), "Điều chỉnh giảm / Thu nhập miễn thuế [B8]")
     }
 
@@ -2852,6 +2888,22 @@ export class TTaxService {
       .from(schema.transactions)
       .where(and(...conds))
       .all()
+
+    // Collect posted debit accounts per transaction so purely capitalized asset/inventory purchases (15x/21x/24x) are not double-added to P&L B4
+    const debitAccountsByTx = new Map<string, string[]>()
+    const txDebitRows = this.sqlite
+      .prepare(
+        `SELECT je.transaction_id AS txId, jl.debit_account AS acc
+         FROM journal_lines jl
+         JOIN journal_entries je ON jl.entry_id = je.id
+         WHERE je.workspace_id = ? AND je.transaction_id IS NOT NULL`
+      )
+      .all(workspaceId) as Array<{ txId: string; acc: string }>
+    for (const r of txDebitRows) {
+      const list = debitAccountsByTx.get(r.txId) ?? []
+      list.push(r.acc)
+      debitAccountsByTx.set(r.txId, list)
+    }
 
     const cats = this.db
       .select({
@@ -2890,20 +2942,35 @@ export class TTaxService {
     const provisionalAutoFromLedgerVnd = Math.max(0, Math.round(Number(citPaidRow?.totalPaid ?? 0)))
 
     let provisionalPaid = opts.provisionalCitPaidVnd
-    if (provisionalPaid === undefined) {
+    let provisionalUsesManualOverride = false
+    if (opts.resetProvisionalToAuto) {
+      if (shouldPersist) {
+        this.setSetting(workspaceId, "cit_provisional_paid_vnd", "", "Thuế TNDN đã tạm nộp 4 quý trong năm [E]")
+      }
+      provisionalPaid = provisionalAutoFromLedgerVnd
+      provisionalUsesManualOverride = false
+    } else if (provisionalPaid === undefined) {
       if (settingsMap.cit_provisional_paid_vnd !== undefined && settingsMap.cit_provisional_paid_vnd !== "") {
         const saved = Number(settingsMap.cit_provisional_paid_vnd)
-        provisionalPaid = Number.isFinite(saved) && saved >= 0 ? Math.round(saved) : provisionalAutoFromLedgerVnd
+        if (Number.isFinite(saved) && saved >= 0) {
+          provisionalPaid = Math.round(saved)
+          provisionalUsesManualOverride = true
+        } else {
+          provisionalPaid = provisionalAutoFromLedgerVnd
+        }
       } else {
         provisionalPaid = provisionalAutoFromLedgerVnd
       }
     } else if (Number.isFinite(provisionalPaid) && provisionalPaid >= 0) {
-      this.setSetting(
-        workspaceId,
-        "cit_provisional_paid_vnd",
-        String(Math.round(provisionalPaid)),
-        "Thuế TNDN đã tạm nộp 4 quý trong năm [E]"
-      )
+      provisionalUsesManualOverride = true
+      if (shouldPersist) {
+        this.setSetting(
+          workspaceId,
+          "cit_provisional_paid_vnd",
+          String(Math.round(provisionalPaid)),
+          "Thuế TNDN đã tạm nộp 4 quý trong năm [E]"
+        )
+      }
     }
 
     const refDate = opts.dateTo || opts.dateFrom || new Date().toISOString().slice(0, 10)
@@ -2917,13 +2984,17 @@ export class TTaxService {
       dateFrom: opts.dateFrom,
       dateTo: opts.dateTo,
       financialStatements: fs,
-      transactions: txs,
+      transactions: txs.map((t) => ({
+        ...t,
+        debitAccounts: debitAccountsByTx.get(t.id)
+      })),
       categories: cats,
       counterparties: cps,
       citRatePct,
       priorLossCarryForwardVnd: priorLoss,
       provisionalCitPaidVnd: provisionalPaid,
       provisionalAutoFromLedgerVnd,
+      provisionalUsesManualOverride,
       manualUpwardAdjustmentVnd: manualUp,
       manualDownwardAdjustmentVnd: manualDown,
       nonCashThresholdOverrideVnd: this.getNonCashThresholdOverride(workspaceId)
@@ -2964,16 +3035,20 @@ export class TTaxService {
       dateTo?: string
       primarySector?: HkdTaxSectorCode
       annualExemptThresholdVnd?: number
+      persistSettings?: boolean
     } = {}
   ): HkdDeclaration01CnkdReport {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
     if (!ws) throw new Error("Workspace không tồn tại.")
     const settingsMap = this.getSettings(workspaceId)
     const taxPeriodType: "monthly" | "quarterly" = settingsMap.tax_period === "monthly" ? "monthly" : "quarterly"
+    const shouldPersist = opts.persistSettings === true
 
     let primarySector: HkdTaxSectorCode = opts.primarySector ?? "pp"
     if (opts.primarySector) {
-      this.setSetting(workspaceId, "hkd_primary_sector", opts.primarySector, "Ngành nghề chính Hộ kinh doanh (TT 40)")
+      if (shouldPersist) {
+        this.setSetting(workspaceId, "hkd_primary_sector", opts.primarySector, "Ngành nghề chính Hộ kinh doanh (TT 40)")
+      }
     } else if (
       settingsMap.hkd_primary_sector &&
       HKD_TAX_SECTORS.some((s) => s.code === settingsMap.hkd_primary_sector)
@@ -2985,7 +3060,7 @@ export class TTaxService {
     if (exemptThreshold === undefined) {
       const saved = Number(settingsMap.hkd_exempt_threshold_vnd ?? 500_000_000)
       exemptThreshold = Number.isFinite(saved) && saved >= 0 ? Math.round(saved) : 500_000_000
-    } else if (Number.isFinite(exemptThreshold) && exemptThreshold >= 0) {
+    } else if (shouldPersist && Number.isFinite(exemptThreshold) && exemptThreshold >= 0) {
       this.setSetting(
         workspaceId,
         "hkd_exempt_threshold_vnd",
@@ -3033,30 +3108,72 @@ export class TTaxService {
       .get(workspaceId, `${refYear}-01-01`, `${refYear}-12-31`) as { ytdRev?: number } | undefined
     const ytdRevenueVnd = Math.round(Number(ytdRow?.ytdRev ?? 0))
 
-    // Detect multi-sector revenue posted directly into S1-DT-PP / S1-DT-DV / S1-DT-SX / S1-DT-KHAC accounts
-    const accParams: unknown[] = [workspaceId]
-    let accSql = `SELECT jl.credit_account AS acc, COALESCE(SUM(jl.amount_vnd), 0) AS rev, COUNT(*) AS cnt
+    // Map per-transaction S1-DT-* postings so explicit multi-sector lines are preserved without dropping non-S1-posted transactions (e.g. after regime switch)
+    const txSectorRows = this.sqlite
+      .prepare(
+        `SELECT je.transaction_id AS txId, jl.credit_account AS acc
+         FROM journal_lines jl
+         JOIN journal_entries je ON jl.entry_id = je.id
+         WHERE je.workspace_id = ? AND je.transaction_id IS NOT NULL
+           AND jl.credit_account IN ('S1-DT-PP', 'S1-DT-DV', 'S1-DT-SX', 'S1-DT-KHAC')`
+      )
+      .all(workspaceId) as Array<{ txId: string; acc: string }>
+
+    const accToSector = new Map<string, HkdTaxSectorCode>(HKD_TAX_SECTORS.map((s) => [s.accountCode, s.code]))
+    const txSectorMap = new Map<string, HkdTaxSectorCode>()
+    for (const r of txSectorRows) {
+      const code = accToSector.get(r.acc)
+      if (code && !txSectorMap.has(r.txId)) txSectorMap.set(r.txId, code)
+    }
+
+    const periodTxIdSet = new Set(txs.map((t) => t.id))
+    const periodSectors = new Set<HkdTaxSectorCode>()
+    for (const [txId, sec] of txSectorMap) {
+      if (periodTxIdSet.has(txId)) periodSectors.add(sec)
+    }
+    const hasExplicitMultiSector = periodSectors.size >= 2 || [...periodSectors].some((s) => s !== "pp")
+
+    // Also include standalone manual S1-DT-* journal entries (without transaction_id)
+    const manualS1Params: unknown[] = [workspaceId]
+    let manualS1Sql = `SELECT jl.id AS id, jl.credit_account AS acc, jl.amount_vnd AS amt, je.voucher_date AS dt, je.description AS desc
        FROM journal_lines jl
        JOIN journal_entries je ON jl.entry_id = je.id
-       WHERE je.workspace_id = ? AND jl.credit_account IN ('S1-DT-PP', 'S1-DT-DV', 'S1-DT-SX', 'S1-DT-KHAC')`
+       WHERE je.workspace_id = ? AND je.transaction_id IS NULL
+         AND jl.credit_account IN ('S1-DT-PP', 'S1-DT-DV', 'S1-DT-SX', 'S1-DT-KHAC')`
     if (opts.dateFrom) {
-      accSql += ` AND je.voucher_date >= ?`
-      accParams.push(opts.dateFrom)
+      manualS1Sql += ` AND je.voucher_date >= ?`
+      manualS1Params.push(opts.dateFrom)
     }
     if (opts.dateTo) {
-      accSql += ` AND je.voucher_date <= ?`
-      accParams.push(opts.dateTo)
+      manualS1Sql += ` AND je.voucher_date <= ?`
+      manualS1Params.push(opts.dateTo)
     }
-    accSql += ` GROUP BY jl.credit_account`
-    const accRows = this.sqlite.prepare(accSql).all(...accParams) as Array<{ acc: string; rev: number; cnt: number }>
-    const hasExplicitSectorPosting = accRows.length >= 2 || accRows.some((r) => r.acc !== "S1-DT-PP")
-    const sectorAccountTotals: Partial<Record<HkdTaxSectorCode, { revenueVnd: number; count: number }>> = {}
-    if (hasExplicitSectorPosting) {
-      for (const r of accRows) {
-        const sec = HKD_TAX_SECTORS.find((s) => s.accountCode === r.acc)
-        if (sec) sectorAccountTotals[sec.code] = { revenueVnd: Math.round(Number(r.rev ?? 0)), count: Number(r.cnt ?? 0) }
-      }
-    }
+    const manualS1Rows = this.sqlite.prepare(manualS1Sql).all(...manualS1Params) as Array<{
+      id: string
+      acc: string
+      amt: number
+      dt: string
+      desc: string
+    }>
+
+    const enrichedTxs = [
+      ...txs.map((t) => ({
+        ...t,
+        sectorCode: hasExplicitMultiSector ? txSectorMap.get(t.id) ?? primarySector : primarySector
+      })),
+      ...manualS1Rows.map((m) => ({
+        id: `manual-s1-${m.id}`,
+        direction: "output",
+        totalAmount: Math.round(Number(m.amt ?? 0)),
+        convertedTotalVnd: Math.round(Number(m.amt ?? 0)),
+        categoryCode: null,
+        invoiceSymbol: null,
+        name: m.desc,
+        issuedAt: m.dt,
+        sectorCode: accToSector.get(m.acc) ?? primarySector
+      }))
+    ]
+    const manualS1Total = manualS1Rows.reduce((s, r) => s + Math.round(Number(r.amt ?? 0)), 0)
 
     return computeHkdDeclaration01Cnkd({
       workspaceName: ws.name,
@@ -3066,10 +3183,9 @@ export class TTaxService {
       year: refYear,
       periodNumber,
       primarySector,
-      transactions: txs,
-      ytdRevenueVnd,
-      annualExemptThresholdVnd: exemptThreshold,
-      sectorAccountTotals: hasExplicitSectorPosting ? sectorAccountTotals : undefined
+      transactions: enrichedTxs,
+      ytdRevenueVnd: ytdRevenueVnd + manualS1Total,
+      annualExemptThresholdVnd: exemptThreshold
     })
   }
 
@@ -3127,6 +3243,7 @@ export class TTaxService {
         preTaxAmount: schema.transactions.preTaxAmount,
         vatAmount: schema.transactions.vatAmount,
         totalAmount: schema.transactions.totalAmount,
+        fxRateDecimal: schema.transactions.fxRateDecimal,
         convertedTotalVnd: schema.transactions.convertedTotalVnd
       })
       .from(schema.transactions)
@@ -3532,10 +3649,12 @@ export class TTaxService {
     for (const m of matches) {
       const stmtId = insertedIds[m.bankRowIndex]
       if (!stmtId) continue
+      const batchJson = m.batchTransactionIds && m.batchTransactionIds.length > 1 ? JSON.stringify(m.batchTransactionIds) : null
       this.db
         .update(schema.bankStatements)
         .set({
           matchedTransactionId: m.transactionId,
+          suggestedBatchTxIdsJson: batchJson,
           matchConfidence: m.confidence,
           matchStatus: "suggested"
         })
@@ -3564,8 +3683,21 @@ export class TTaxService {
       .where(eq(schema.bankStatementMatches.workspaceId, workspaceId))
       .all()
 
+    const parseSuggestedBatch = (raw: string | null | undefined): string[] => {
+      if (!raw) return []
+      try {
+        const parsed = JSON.parse(raw) as unknown
+        return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string" && x.length > 0) : []
+      } catch {
+        return []
+      }
+    }
+
     const txIdSet = new Set<string>()
-    for (const s of stmts) if (s.matchedTransactionId) txIdSet.add(s.matchedTransactionId)
+    for (const s of stmts) {
+      if (s.matchedTransactionId) txIdSet.add(s.matchedTransactionId)
+      for (const bid of parseSuggestedBatch(s.suggestedBatchTxIdsJson)) txIdSet.add(bid)
+    }
     for (const m of matchRows) txIdSet.add(m.transactionId)
 
     const matchedIds = [...txIdSet]
@@ -3632,15 +3764,89 @@ export class TTaxService {
       }
       const matchedTotalVnd = multi.reduce((sum, x) => sum + (Number(x.allocatedAmountVnd) || 0), 0)
       const primaryTxId = multi[0]?.transactionId ?? s.matchedTransactionId
+      const suggestedBatchIds = s.matchStatus === "suggested" ? parseSuggestedBatch(s.suggestedBatchTxIdsJson) : []
+      const suggestedBatchTransactions = suggestedBatchIds
+        .map((id) => matchedMap.get(id))
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
       return {
         ...s,
         matchedTransactionId: primaryTxId,
         matchedTransaction: primaryTxId ? matchedMap.get(primaryTxId) ?? null : null,
+        suggestedBatchTransactions: suggestedBatchTransactions.length > 1 ? suggestedBatchTransactions : undefined,
         matches: multi,
         matchedTotalVnd,
         intent: classifyBankRowIntent(s)
       }
     })
+  }
+
+  private confirmBankBatchAtomic(workspaceId: string, statementId: string, transactionIds: string[]): number {
+    const uniqueIds = [...new Set(transactionIds.filter(Boolean))]
+    if (uniqueIds.length === 0) return 0
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    const stmt = this.db
+      .select()
+      .from(schema.bankStatements)
+      .where(and(eq(schema.bankStatements.id, statementId), eq(schema.bankStatements.workspaceId, workspaceId)))
+      .get()
+    if (!stmt || !ws) throw new Error("Không tìm thấy dòng sao kê trong workspace.")
+    this.assertNotLocked(ws.lockDate, stmt.txDate)
+
+    const txRows = this.db
+      .select({
+        id: schema.transactions.id,
+        issuedAt: schema.transactions.issuedAt,
+        totalAmount: schema.transactions.totalAmount,
+        convertedTotalVnd: schema.transactions.convertedTotalVnd
+      })
+      .from(schema.transactions)
+      .where(and(eq(schema.transactions.workspaceId, workspaceId), inArray(schema.transactions.id, uniqueIds)))
+      .all()
+    if (txRows.length !== uniqueIds.length) {
+      throw new Error("Một số giao dịch trong gói gợi ý thanh toán gộp không còn tồn tại.")
+    }
+    for (const row of txRows) {
+      this.assertTransactionUnlocked(workspaceId, row.id, ws.lockDate, row.issuedAt)
+    }
+
+    this.db.transaction((tx) => {
+      for (const row of txRows) {
+        const alloc = Math.max(0, Math.round(row.convertedTotalVnd ?? row.totalAmount))
+        const existing = tx
+          .select()
+          .from(schema.bankStatementMatches)
+          .where(
+            and(
+              eq(schema.bankStatementMatches.workspaceId, workspaceId),
+              eq(schema.bankStatementMatches.statementId, statementId),
+              eq(schema.bankStatementMatches.transactionId, row.id)
+            )
+          )
+          .get()
+        if (!existing) {
+          tx.insert(schema.bankStatementMatches)
+            .values({
+              id: randomUUID(),
+              workspaceId,
+              statementId,
+              transactionId: row.id,
+              allocatedAmountVnd: alloc
+            })
+            .run()
+        } else {
+          tx.update(schema.bankStatementMatches)
+            .set({ allocatedAmountVnd: alloc })
+            .where(eq(schema.bankStatementMatches.id, existing.id))
+            .run()
+        }
+        tx.update(schema.transactions)
+          .set({ paymentStatus: "paid", updatedAt: new Date().toISOString() })
+          .where(and(eq(schema.transactions.id, row.id), eq(schema.transactions.workspaceId, workspaceId)))
+          .run()
+      }
+      this.syncBankStatementSummaryInTx(tx, workspaceId, statementId)
+    })
+    return txRows.length
   }
 
   autoConfirmHighConfidenceBankMatches(workspaceId: string, minConfidence = 0.85) {
@@ -3652,17 +3858,32 @@ export class TTaxService {
       .all()
 
     let confirmed = 0
+    let confirmedInvoices = 0
     let skippedLocked = 0
     for (const row of suggested) {
       if (!row.matchedTransactionId || (row.matchConfidence ?? 0) < threshold) continue
+      let batchIds: string[] = []
+      if (row.suggestedBatchTxIdsJson) {
+        try {
+          const parsed = JSON.parse(row.suggestedBatchTxIdsJson) as unknown
+          if (Array.isArray(parsed)) batchIds = parsed.filter((x): x is string => typeof x === "string" && x.length > 0)
+        } catch {
+          // fallback to single match
+        }
+      }
       try {
-        this.addBankMatch(workspaceId, row.id, row.matchedTransactionId)
+        if (batchIds.length > 1) {
+          confirmedInvoices += this.confirmBankBatchAtomic(workspaceId, row.id, batchIds)
+        } else {
+          this.addBankMatch(workspaceId, row.id, row.matchedTransactionId)
+          confirmedInvoices += 1
+        }
         confirmed += 1
       } catch {
         skippedLocked += 1
       }
     }
-    return { confirmed, skippedLocked, minConfidence: threshold }
+    return { confirmed, confirmedInvoices, skippedLocked, minConfidence: threshold }
   }
 
   async exportBankReconciliationExcel(workspaceId: string) {
@@ -3705,12 +3926,12 @@ export class TTaxService {
       .all()
     if (remaining.length === 0) {
       tx.update(schema.bankStatements)
-        .set({ matchedTransactionId: null, matchStatus: "unmatched", matchConfidence: null })
+        .set({ matchedTransactionId: null, suggestedBatchTxIdsJson: null, matchStatus: "unmatched", matchConfidence: null })
         .where(and(eq(schema.bankStatements.id, statementId), eq(schema.bankStatements.workspaceId, workspaceId)))
         .run()
     } else {
       tx.update(schema.bankStatements)
-        .set({ matchedTransactionId: remaining[0]!.transactionId, matchStatus: "matched", matchConfidence: 1 })
+        .set({ matchedTransactionId: remaining[0]!.transactionId, suggestedBatchTxIdsJson: null, matchStatus: "matched", matchConfidence: 1 })
         .where(and(eq(schema.bankStatements.id, statementId), eq(schema.bankStatements.workspaceId, workspaceId)))
         .run()
     }
@@ -3796,6 +4017,25 @@ export class TTaxService {
   }
 
   confirmBankMatch(workspaceId: string, statementId: string, transactionId: string) {
+    const stmt = this.db
+      .select()
+      .from(schema.bankStatements)
+      .where(and(eq(schema.bankStatements.id, statementId), eq(schema.bankStatements.workspaceId, workspaceId)))
+      .get()
+    if (stmt && stmt.matchStatus === "suggested" && stmt.suggestedBatchTxIdsJson) {
+      try {
+        const parsed = JSON.parse(stmt.suggestedBatchTxIdsJson) as unknown
+        if (Array.isArray(parsed)) {
+          const batchIds = parsed.filter((x): x is string => typeof x === "string" && x.length > 0)
+          if (batchIds.length > 1 && (!transactionId || batchIds.includes(transactionId))) {
+            this.confirmBankBatchAtomic(workspaceId, statementId, batchIds)
+            return
+          }
+        }
+      } catch {
+        // fallback to single match
+      }
+    }
     this.addBankMatch(workspaceId, statementId, transactionId)
   }
 

@@ -64,6 +64,51 @@ test("Web: protected API, token session, exports, responsive accounting pages an
       const citXlsxRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "cit03_excel", workspaceId: wsId }) })
       const hkdXmlRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "hkd01_xml", workspaceId: wsId }) })
       const hkdXmlText = await hkdXmlRes.text()
+      const bankXlsxRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "bank_reconcile_excel", workspaceId: wsId }) })
+      // Seed 1 invoice + reconcile via GDT CSV offline + export GDT reconcile Excel
+      await fetch("/api/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          method: "createTransaction",
+          args: [wsId, { name: "HĐ GDT E2E", merchant: "NCC E2E", merchantTaxCode: "0311111111", invoiceSymbol: "1C26TAA", invoiceNumber: "00000101", direction: "input", preTaxAmount: 10000000, vatAmount: 800000, totalAmount: 10800000, issuedAt: "2026-07-05", paymentStatus: "unpaid" }]
+        })
+      })
+      const gdtCsvB64 = btoa(
+        unescape(
+          encodeURIComponent(
+            "Ký hiệu mẫu số,Ký hiệu hóa đơn,Số hóa đơn,Ngày lập,MST người bán,Tên người bán,Tổng tiền chưa thuế,Tổng tiền thuế,Tổng tiền thanh toán,Trạng thái hóa đơn\n" +
+              "1,C26TAA,101,05/07/2026,0311111111,NCC E2E,10000000,800000,10800000,Hóa đơn mới\n" +
+              "1,C26TBB,202,06/07/2026,0312222222,NCC Thiếu Sổ,5000000,400000,5400000,Hóa đơn mới"
+          )
+        )
+      )
+      const gdtRec = await (
+        await fetch("/api/rpc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ method: "reconcileGdtInvoices", args: [wsId, { direction: "input", file: { filename: "gdt.csv", base64: gdtCsvB64 } }] })
+        })
+      ).json()
+      const gdtXlsxRes = await fetch("/api/export-custom", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "gdt_reconcile_excel", workspaceId: wsId, report: gdtRec }) })
+      // Import VCB bank CSV with Vietnamese dot formatting & run autoConfirmHighConfidenceBankMatches
+      const bankCsvB64 = btoa(
+        unescape(
+          encodeURIComponent("Ngày giao dịch,Nội dung,Ghi nợ,Ghi có\n2026-07-06,TT HD 00000101 MST 0311111111 NCC E2E,10.800.000,0")
+        )
+      )
+      await fetch("/api/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: "importBankStatement", args: [wsId, "vcb.csv", bankCsvB64, "VCB"] })
+      })
+      const autoBank = await (
+        await fetch("/api/rpc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ method: "autoConfirmHighConfidenceBankMatches", args: [wsId, 0.85] })
+        })
+      ).json()
       return {
         status: response.status,
         size: (await response.arrayBuffer()).byteLength,
@@ -81,7 +126,14 @@ test("Web: protected API, token session, exports, responsive accounting pages an
         citXlsxStatus: citXlsxRes.status,
         citXlsxSize: (await citXlsxRes.arrayBuffer()).byteLength,
         hkdXmlStatus: hkdXmlRes.status,
-        hkdXmlValid: hkdXmlText.includes("<maTKhai>473</maTKhai>")
+        hkdXmlValid: hkdXmlText.includes("<maTKhai>473</maTKhai>"),
+        bankXlsxStatus: bankXlsxRes.status,
+        bankXlsxSize: (await bankXlsxRes.arrayBuffer()).byteLength,
+        gdtRecMatched: gdtRec.summary.matched,
+        gdtRecMissing: gdtRec.summary.missingInLedger,
+        gdtXlsxStatus: gdtXlsxRes.status,
+        gdtXlsxSize: (await gdtXlsxRes.arrayBuffer()).byteLength,
+        autoBankConfirmed: autoBank.confirmed
       }
     }, ws)
     expect(result.status).toBe(200)
@@ -101,6 +153,13 @@ test("Web: protected API, token session, exports, responsive accounting pages an
     expect(result.citXlsxSize).toBeGreaterThan(1000)
     expect(result.hkdXmlStatus).toBe(200)
     expect(result.hkdXmlValid).toBe(true)
+    expect(result.bankXlsxStatus).toBe(200)
+    expect(result.bankXlsxSize).toBeGreaterThan(1000)
+    expect(result.gdtRecMatched).toBe(1)
+    expect(result.gdtRecMissing).toBe(1)
+    expect(result.gdtXlsxStatus).toBe(200)
+    expect(result.gdtXlsxSize).toBeGreaterThan(1000)
+    expect(result.autoBankConfirmed).toBe(1)
     await page.locator('[data-nav="converter"]').click()
     await page.locator("summary").filter({ hasText: "PDF / Ảnh" }).click()
     const input = page.getByLabel("Chọn tài liệu trích xuất")

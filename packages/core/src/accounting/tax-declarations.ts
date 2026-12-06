@@ -14,8 +14,101 @@ import type {
 } from "../types.js"
 import type { GdtInvoiceSummary } from "../gdt-portal/client.js"
 import { computeTaxPeriodDmyBounds } from "./financial-statements.js"
-import { resolveNonCashThresholdVnd } from "./non-cash-threshold.js"
+import { isValidDocumentDate, resolveNonCashThresholdVnd } from "./non-cash-threshold.js"
 import { HKD_TAX_SECTORS } from "./regimes.js"
+
+/**
+ * Safely converts an ExcelJS cell value (Date, formula result, richText, hyperlink, primitive) to trimmed text.
+ */
+export function extractExcelCellText(value: unknown): string {
+  if (value === null || value === undefined) return ""
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return ""
+    const y = value.getUTCFullYear()
+    const m = String(value.getUTCMonth() + 1).padStart(2, "0")
+    const d = String(value.getUTCDate()).padStart(2, "0")
+    return `${y}-${m}-${d}`
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>
+    if ("result" in obj && obj.result !== undefined) {
+      return extractExcelCellText(obj.result)
+    }
+    if (Array.isArray(obj.richText)) {
+      return obj.richText
+        .map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text?: unknown }).text ?? "") : ""))
+        .join("")
+        .trim()
+    }
+    if (typeof obj.text === "string") {
+      return obj.text.trim()
+    }
+    if ("error" in obj) return ""
+  }
+  return String(value).trim()
+}
+
+/**
+ * Extracts a dense row of trimmed string cells from an ExcelJS Row without skipping empty sparse cells.
+ */
+export function extractExcelRowCells(row: ExcelJS.Row, colCount?: number): string[] {
+  const maxCols = Math.max(colCount ?? 0, row.cellCount, row.actualCellCount)
+  const vals: string[] = []
+  for (let c = 1; c <= maxCols; c++) {
+    vals.push(extractExcelCellText(row.getCell(c).value))
+  }
+  return vals
+}
+
+/**
+ * Parses Vietnamese (1.234.567,50 / 1.000.000) and US (1,234,567.50 / 1,000,000) monetary strings accurately.
+ */
+export function parseVietnamMoney(raw: unknown): number {
+  if (typeof raw === "number") return Number.isFinite(raw) ? Math.round(raw) : 0
+  const s = extractExcelCellText(raw)
+  if (!s) return 0
+  const cleaned = s.replace(/[^\d.,-]/g, "")
+  if (!cleaned || cleaned === "-") return 0
+
+  const negative = cleaned.startsWith("-")
+  const unsigned = cleaned.replace(/-/g, "")
+  if (!unsigned) return 0
+
+  const dots = (unsigned.match(/\./g) ?? []).length
+  const commas = (unsigned.match(/,/g) ?? []).length
+  const lastDot = unsigned.lastIndexOf(".")
+  const lastComma = unsigned.lastIndexOf(",")
+  let normalized = unsigned
+
+  if (dots > 0 && commas > 0) {
+    // Both separators present: whichever appears last is the decimal separator
+    if (lastComma > lastDot) {
+      // Vietnamese/European: 1.234.567,50
+      normalized = unsigned.replace(/\./g, "").replace(",", ".")
+    } else {
+      // US/UK: 1,234,567.50
+      normalized = unsigned.replace(/,/g, "")
+    }
+  } else if (dots > 1) {
+    // Multiple dots: 1.234.567
+    normalized = unsigned.replace(/\./g, "")
+  } else if (commas > 1) {
+    // Multiple commas: 1,234,567
+    normalized = unsigned.replace(/,/g, "")
+  } else if (dots === 1) {
+    // Single dot: 1.000 (thousands) vs 10.5 or 10.50 (decimal)
+    const frac = unsigned.slice(lastDot + 1)
+    normalized = frac.length === 3 ? unsigned.replace(".", "") : unsigned
+  } else if (commas === 1) {
+    // Single comma: 1,000 (thousands) vs 10,5 or 10,50 (decimal)
+    const frac = unsigned.slice(lastComma + 1)
+    normalized = frac.length === 3 ? unsigned.replace(",", "") : unsigned.replace(",", ".")
+  }
+
+  const n = Number(normalized)
+  if (!Number.isFinite(n)) return 0
+  return Math.round(negative ? -n : n)
+}
 
 function escapeXml(value: string): string {
   return value
@@ -61,6 +154,8 @@ export interface CitTxInput {
   paymentMethod?: string | null
   categoryCode?: string | null
   complianceStatus?: string | null
+  /** Debited VAS account codes posted for this transaction (used to avoid double-adding capitalized 15x/21x/24x into P&L B4). */
+  debitAccounts?: string[]
 }
 
 export interface CitCategoryInput {
@@ -97,6 +192,7 @@ export function computeCitDeclaration03(params: {
   manualUpwardAdjustmentVnd?: number
   manualDownwardAdjustmentVnd?: number
   nonCashThresholdOverrideVnd?: number
+  provisionalUsesManualOverride?: boolean
 }): CitDeclaration03Report {
   const year = params.fiscalYear || new Date().getFullYear()
   const periodFromDmy = params.dateFrom
@@ -116,13 +212,55 @@ export function computeCitDeclaration03(params: {
 
   const nonDeductibleItems: CitNonDeductibleItem[] = []
   let b4Auto = 0
+  let capitalizedNonCashExcludedCount = 0
+
+  // Pre-aggregate same-day same-vendor cash input transactions below single-invoice threshold (Art. 26 Decree 181/2025)
+  const sameDaySplitIds = new Map<string, { combinedTotal: number; count: number; threshold: number }>()
+  const sameDayBuckets = new Map<string, Array<{ id: string; totalVnd: number; issuedAt: string; threshold: number }>>()
+  for (const tx of params.transactions) {
+    if (tx.direction !== "input" || !isCashMethod(tx.paymentMethod)) continue
+    const fx = Number(tx.fxRateDecimal || "1") || 1
+    const totalVnd =
+      tx.convertedTotalVnd != null ? Math.round(Number(tx.convertedTotalVnd)) : Math.round(Number(tx.totalAmount || 0) * fx)
+    const issued = (tx.issuedAt ?? "").trim()
+    const threshold = resolveNonCashThresholdVnd(issued, params.nonCashThresholdOverrideVnd)
+    if (totalVnd > 0 && totalVnd < threshold && isValidDocumentDate(issued)) {
+      const vKey = (tx.merchantTaxCode ?? "").trim() || normText(tx.merchant)
+      if (vKey) {
+        const dayKey = `${issued}|${vKey}`
+        const arr = sameDayBuckets.get(dayKey) ?? []
+        arr.push({ id: tx.id, totalVnd, issuedAt: issued, threshold })
+        sameDayBuckets.set(dayKey, arr)
+      }
+    }
+  }
+  for (const [, bucket] of sameDayBuckets) {
+    if (bucket.length < 2) continue
+    const threshold = bucket[0]!.threshold
+    const combinedTotal = bucket.reduce((s, x) => s + x.totalVnd, 0)
+    if (combinedTotal >= threshold) {
+      for (const item of bucket) {
+        sameDaySplitIds.set(item.id, { combinedTotal, count: bucket.length, threshold })
+      }
+    }
+  }
+
+  const isPurelyCapitalized = (debitAccounts?: string[]): boolean => {
+    if (!debitAccounts || debitAccounts.length === 0) return false
+    const nonVat = debitAccounts.map((a) => a.trim().toUpperCase()).filter((a) => a && !a.startsWith("133"))
+    if (nonVat.length === 0) return false
+    const hasExpense = nonVat.some((a) => a.startsWith("6") || a.startsWith("811") || a.startsWith("S2"))
+    if (hasExpense) return false
+    return nonVat.every((a) => a.startsWith("15") || a.startsWith("21") || a.startsWith("241") || a.startsWith("242"))
+  }
 
   for (const tx of params.transactions) {
     if (tx.direction !== "input") continue
     const fx = Number(tx.fxRateDecimal || "1") || 1
     const preTax = Math.round(Number(tx.preTaxAmount || 0) * fx)
     const vat = Math.round(Number(tx.vatAmount || 0) * fx)
-    const totalVnd = Math.round(Number(tx.convertedTotalVnd ?? tx.totalAmount ?? preTax + vat))
+    const totalVnd =
+      tx.convertedTotalVnd != null ? Math.round(Number(tx.convertedTotalVnd)) : Math.round(Number(tx.totalAmount || 0) * fx)
     if (preTax <= 0 && totalVnd <= 0) continue
 
     const reasons: string[] = []
@@ -134,11 +272,18 @@ export function computeCitDeclaration03(params: {
     const threshold = resolveNonCashThresholdVnd(tx.issuedAt ?? "", params.nonCashThresholdOverrideVnd)
     if (totalVnd >= threshold && isCashMethod(tx.paymentMethod)) {
       reasons.push(`Chi tiền mặt ≥ ${threshold.toLocaleString("vi-VN")} đ (không có chứng từ TT không dùng tiền mặt)`)
+    } else {
+      const splitInfo = sameDaySplitIds.get(tx.id)
+      if (splitInfo) {
+        reasons.push(
+          `Tách ${splitInfo.count} HĐ tiền mặt cùng ngày cùng NCC tổng ${splitInfo.combinedTotal.toLocaleString("vi-VN")} đ ≥ ${splitInfo.threshold.toLocaleString("vi-VN")} đ (Điều 26 NĐ 181/2025)`
+        )
+      }
     }
 
     const mst = (tx.merchantTaxCode ?? "").trim()
     const cp = mst ? cpMap.get(mst) : undefined
-    if (cp && (cp.status === "closed" || cp.status === "risk_flagged")) {
+    if (cp && (cp.status === "closed" || cp.status === "inactive" || cp.status === "risk_flagged")) {
       reasons.push(`NCC MST ${mst} ở trạng thái rủi ro (${cp.status})`)
     }
 
@@ -147,6 +292,11 @@ export function computeCitDeclaration03(params: {
     }
 
     if (reasons.length > 0) {
+      // Do not add balance-sheet capitalized purchases (TK 15x/21x/241/242 with no 6xx/811 expense posting) into P&L B4
+      if (isPurelyCapitalized(tx.debitAccounts)) {
+        capitalizedNonCashExcludedCount += 1
+        continue
+      }
       const addBack = preTax > 0 ? preTax : totalVnd
       b4Auto += addBack
       nonDeductibleItems.push({
@@ -301,11 +451,13 @@ export function computeCitDeclaration03(params: {
     b13TaxableIncomeBeforeLossVnd: b13,
     c1TaxableIncomeVnd: c1,
     c3aPriorLossCarryForwardVnd: c3a,
+    priorLossRequestedVnd: maxLossRequested,
     c4AssessableIncomeVnd: c4,
     c6CitPayableStandardVnd: c6,
     c10TotalCitPayableVnd: c10,
     eProvisionalCitPaidVnd: ePaid,
     eProvisionalAutoFromLedgerVnd: eAuto,
+    provisionalUsesManualOverride: Boolean(params.provisionalUsesManualOverride),
     gRemainingCitPayableVnd: gRemaining,
     required80PctProvisionalVnd: required80Pct,
     provisionalRatioPct,
@@ -313,6 +465,7 @@ export function computeCitDeclaration03(params: {
     compliant80PctRule,
     revenueNetVnd: params.financialStatements.incomeStatement.revenueNetVnd,
     citPostedIn821Vnd: params.financialStatements.incomeStatement.citPostedVnd,
+    capitalizedNonCashExcludedCount,
     nonDeductibleItems,
     rows
   }
@@ -463,8 +616,8 @@ export function computeHkdDeclaration01Cnkd(params: {
     const amt = Math.round(Number(tx.convertedTotalVnd ?? tx.totalAmount ?? 0))
     if (tx.direction === "output") {
       revenueInvoiceCount += 1
-      const sym = (tx.invoiceSymbol ?? "").toUpperCase()
-      if (sym.length >= 4 && sym[3] === "M") {
+      const sym = (tx.invoiceSymbol ?? "").trim().toUpperCase().replace(/\s+/g, "")
+      if (/^[1-6]?[CK]\d{2}M[A-Z]{2}$/.test(sym)) {
         cashRegisterInvoiceCount += 1
       }
       if (!useAccountBreakdown) {
@@ -691,6 +844,16 @@ function normalizeInvoiceNumberForMatch(raw: string | number | null | undefined)
   return stripped || "0"
 }
 
+function formatGdtSymbol(templateCode: string | number | null | undefined, symbol: string | null | undefined): string {
+  const s = String(symbol ?? "").trim().toUpperCase().replace(/\s+/g, "")
+  const tmpl = String(templateCode ?? "").trim()
+  if (!s) return tmpl
+  if (tmpl && s.startsWith(tmpl) && /^[1-6][CK]\d{2}[A-Z]{3}$/.test(s)) {
+    return s
+  }
+  return `${tmpl}${s}`.trim()
+}
+
 function normalizeIsoDate(raw: string | null | undefined): string {
   const s = String(raw ?? "").trim()
   if (!s) return ""
@@ -703,29 +866,7 @@ function normalizeIsoDate(raw: string | null | undefined): string {
 }
 
 function parseMoneyVal(raw: unknown): number {
-  if (typeof raw === "number") return Number.isFinite(raw) ? Math.round(raw) : 0
-  const s = String(raw ?? "").trim()
-  if (!s) return 0
-  // Handle Vietnamese 1.000.000 or US 1,000,000 formatting safely
-  const cleaned = s.replace(/[^\d.,-]/g, "")
-  if (!cleaned) return 0
-  // If multiple dots or commas, remove thousand separators
-  const dots = (cleaned.match(/\./g) ?? []).length
-  const commas = (cleaned.match(/,/g) ?? []).length
-  let normalized = cleaned
-  if (dots > 1 && commas === 0) {
-    normalized = cleaned.replace(/\./g, "")
-  } else if (commas > 1 && dots === 0) {
-    normalized = cleaned.replace(/,/g, "")
-  } else if (dots === 1 && commas === 0 && /\.\d{3}$/.test(cleaned)) {
-    normalized = cleaned.replace(/\./g, "")
-  } else if (commas === 1 && dots === 0 && /,\d{3}$/.test(cleaned)) {
-    normalized = cleaned.replace(/,/g, "")
-  } else {
-    normalized = cleaned.replace(/,/g, "")
-  }
-  const n = Number(normalized)
-  return Number.isFinite(n) ? Math.round(n) : 0
+  return parseVietnamMoney(raw)
 }
 
 function mapGdtStatusTextToCode(raw: string): number {
@@ -754,8 +895,9 @@ export async function parseGdtPortalExportBuffer(
     await wb.xlsx.load(buffer as never)
     const sheet = wb.worksheets[0]
     if (!sheet) return []
+    const colCount = sheet.columnCount
     sheet.eachRow((row) => {
-      const vals = (row.values as unknown[]).slice(1).map((v) => String(v ?? "").trim())
+      const vals = extractExcelRowCells(row, colCount)
       if (vals.some(Boolean)) rows.push(vals)
     })
   } else {
@@ -771,7 +913,7 @@ export async function parseGdtPortalExportBuffer(
   }
 
   let headerIdx = -1
-  for (let i = 0; i < Math.min(rows.length, 25); i++) {
+  for (let i = 0; i < Math.min(rows.length, 30); i++) {
     const joined = normText(rows[i]!.join(" "))
     if (
       (joined.includes("so hoa don") || joined.includes("so hd") || joined.includes("shdon")) &&
@@ -784,22 +926,30 @@ export async function parseGdtPortalExportBuffer(
   if (headerIdx < 0 || headerIdx >= rows.length - 1) return []
 
   const headers = rows[headerIdx]!.map((h) => normText(h))
-  const findCol = (pats: string[]) => headers.findIndex((h) => pats.some((p) => h.includes(p)))
+  // Pattern-priority search so specific headers ("ky hieu hoa don", "trang thai hoa don") beat broad fallbacks ("ky hieu", "trang thai")
+  const findCol = (pats: string[], exclude: Set<number> = new Set()): number => {
+    for (const p of pats) {
+      const idx = headers.findIndex((h, i) => !exclude.has(i) && h.includes(p))
+      if (idx >= 0) return idx
+    }
+    return -1
+  }
 
-  const tmplCol = findCol(["ky hieu mau so", "mau so", "khmshdon"])
-  const symCol = findCol(["ky hieu hoa don", "ky hieu hd", "ky hieu", "khhdon"])
+  const tmplCol = findCol(["ky hieu mau so", "mau so hoa don", "mau so", "khmshdon"])
+  const excludeTmpl = tmplCol >= 0 ? new Set([tmplCol]) : new Set<number>()
+  const symCol = findCol(["ky hieu hoa don", "ky hieu hd", "khhdon", "ky hieu"], excludeTmpl)
   const numCol = findCol(["so hoa don", "so hd", "shdon"])
   const dateCol = findCol(["ngay lap", "ngay hoa don", "ngay hd", "tdlap"])
   const sellerMstCol = findCol(["mst nguoi ban", "ma so thue nguoi ban", "nbmst"])
   const sellerNameCol = findCol(["ten nguoi ban", "don vi ban", "nbten"])
   const buyerMstCol = findCol(["mst nguoi mua", "ma so thue nguoi mua", "nmmst"])
   const buyerNameCol = findCol(["ten nguoi mua", "don vi mua", "nmten"])
-  const genericMstCol = findCol(["mst", "ma so thue"])
+  const genericMstCol = findCol(["ma so thue", "mst"])
   const genericNameCol = findCol(["ten don vi", "doi tac", "nha cung cap", "khach hang"])
   const preTaxCol = findCol(["tong tien chua thue", "tien chua thue", "truoc thue", "tgtcthue", "doanh so chua thue"])
   const vatCol = findCol(["tong tien thue", "tien thue", "thue gtgt", "tgtthue"])
   const totalCol = findCol(["tong tien thanh toan", "tong thanh toan", "tong cong", "tgtttbso"])
-  const statusCol = findCol(["trang thai hoa don", "trang thai", "tthai"])
+  const statusCol = findCol(["trang thai hoa don", "tthai", "trang thai"])
 
   if (numCol < 0) return []
 
@@ -854,12 +1004,13 @@ export interface LedgerInvoiceForReconcile {
   preTaxAmount: number
   vatAmount: number
   totalAmount: number
+  fxRateDecimal?: string | null
   convertedTotalVnd?: number | null
 }
 
 /**
  * Reconciles Vietnam GDT E-Invoice Portal records against local T-Tax ledger transactions.
- * Detects missing invoices on either side, amount/VAT discrepancies, and cancelled/replaced/adjusted GDT statuses.
+ * Two-pass 1-to-1 matching prevents double-matching or cross-symbol hijacking and supports B2C output invoices & FX conversion.
  */
 export function reconcileGdtInvoicesWithLedger(params: {
   direction: TransactionDirection
@@ -875,28 +1026,81 @@ export function reconcileGdtInvoicesWithLedger(params: {
   const makeKey = (mst: string, sym: string, num: string) =>
     `${mst.trim()}|${sym}|${normalizeInvoiceNumberForMatch(num)}`
 
-  const ledgerByStrictKey = new Map<string, LedgerInvoiceForReconcile>()
-  const ledgerByLooseKey = new Map<string, LedgerInvoiceForReconcile>()
+  const ledgerByStrictKey = new Map<string, LedgerInvoiceForReconcile[]>()
+  const ledgerByLooseKey = new Map<string, LedgerInvoiceForReconcile[]>()
   for (const tx of ledgerFiltered) {
     const mst = (tx.merchantTaxCode ?? "").trim()
     const sym = normalizeSymbolForMatch(undefined, tx.invoiceSymbol)
     const strictKey = makeKey(mst, sym, tx.invoiceNumber ?? "")
     const looseKey = `${mst}|${normalizeInvoiceNumberForMatch(tx.invoiceNumber)}`
-    if (!ledgerByStrictKey.has(strictKey)) ledgerByStrictKey.set(strictKey, tx)
-    if (!ledgerByLooseKey.has(looseKey)) ledgerByLooseKey.set(looseKey, tx)
+    const strictList = ledgerByStrictKey.get(strictKey) ?? []
+    strictList.push(tx)
+    ledgerByStrictKey.set(strictKey, strictList)
+    const looseList = ledgerByLooseKey.get(looseKey) ?? []
+    looseList.push(tx)
+    ledgerByLooseKey.set(looseKey, looseList)
   }
 
   const matchedLedgerIds = new Set<string>()
-  const items: GdtReconciliationItem[] = []
+  const pickUnmatched = (
+    list: LedgerInvoiceForReconcile[] | undefined,
+    allowSymbolMismatch: boolean,
+    gdtSym: string
+  ): LedgerInvoiceForReconcile | undefined => {
+    if (!list) return undefined
+    for (const candidate of list) {
+      if (matchedLedgerIds.has(candidate.id)) continue
+      if (!allowSymbolMismatch) return candidate
+      const candSym = normalizeSymbolForMatch(undefined, candidate.invoiceSymbol)
+      // Allow loose fallback only if at least one side lacks a symbol
+      if (!gdtSym || !candSym || gdtSym === candSym) return candidate
+    }
+    return undefined
+  }
 
-  for (const g of params.gdtInvoices) {
-    const cpTaxCode = (dir === "input" ? g.nbmst : g.nmmst || g.nbmst || "").trim()
+  // Pass 1: exact (MST + symbol + invoiceNumber) match first so loose fallback can never hijack an exact match
+  const matchedPair = new Map<number, LedgerInvoiceForReconcile>()
+  const prepared = params.gdtInvoices.map((g, idx) => {
+    const cpTaxCode = (dir === "input" ? g.nbmst : g.nmmst ?? "").trim()
     const cpName = (dir === "input" ? g.nbten : g.nmten || g.nbten || "").trim()
     const normSym = normalizeSymbolForMatch(g.khmshdon, g.khhdon)
     const invNoStr = String(g.shdon ?? "").trim()
     const strictKey = makeKey(cpTaxCode, normSym, invNoStr)
     const looseKey = `${cpTaxCode}|${normalizeInvoiceNumberForMatch(invNoStr)}`
-    const ledger = ledgerByStrictKey.get(strictKey) ?? ledgerByLooseKey.get(looseKey)
+    return { g, idx, cpTaxCode, cpName, normSym, invNoStr, strictKey, looseKey }
+  })
+
+  for (const p of prepared) {
+    const exact = pickUnmatched(ledgerByStrictKey.get(p.strictKey), false, p.normSym)
+    if (exact) {
+      matchedLedgerIds.add(exact.id)
+      matchedPair.set(p.idx, exact)
+    }
+  }
+
+  // Pass 2: loose fallback ONLY when one side has no symbol (e.g. legacy manual entry missing invoiceSymbol)
+  for (const p of prepared) {
+    if (matchedPair.has(p.idx)) continue
+    const loose = pickUnmatched(ledgerByLooseKey.get(p.looseKey), true, p.normSym)
+    if (loose) {
+      matchedLedgerIds.add(loose.id)
+      matchedPair.set(p.idx, loose)
+    }
+  }
+
+  const items: GdtReconciliationItem[] = []
+  const ledgerAmountsVnd = (tx: LedgerInvoiceForReconcile) => {
+    const fx = Number(tx.fxRateDecimal || "1") || 1
+    const pre = Math.round(Number(tx.preTaxAmount ?? 0) * fx)
+    const vat = Math.round(Number(tx.vatAmount ?? 0) * fx)
+    const tot =
+      tx.convertedTotalVnd != null ? Math.round(Number(tx.convertedTotalVnd)) : Math.round(Number(tx.totalAmount ?? pre + vat) * fx)
+    return { pre, vat, tot }
+  }
+
+  for (const p of prepared) {
+    const { g, idx, cpTaxCode, cpName, invNoStr, strictKey } = p
+    const ledger = matchedPair.get(idx)
 
     const gdtPre = Math.round(Number(g.tgtcthue ?? 0))
     const gdtVat = Math.round(Number(g.tgtthue ?? 0))
@@ -904,6 +1108,7 @@ export function reconcileGdtInvoicesWithLedger(params: {
     const statusLabel = GDT_STATUS_LABELS[g.tthai] ?? `Trạng thái ${g.tthai}`
     const isRiskGdtStatus = g.tthai === 4 || g.tthai === 5 || g.tthai === 6
     const issuedDate = normalizeIsoDate(g.tdlap)
+    const displaySymbol = formatGdtSymbol(g.khmshdon, g.khhdon)
 
     if (!ledger) {
       items.push({
@@ -912,7 +1117,7 @@ export function reconcileGdtInvoicesWithLedger(params: {
         direction: dir,
         taxCode: cpTaxCode,
         counterpartyName: cpName || cpTaxCode || "Đối tác GDT",
-        symbol: `${g.khmshdon}${g.khhdon}`.trim(),
+        symbol: displaySymbol,
         invoiceNumber: invNoStr,
         issuedDate,
         gdtPreTaxVnd: gdtPre,
@@ -931,10 +1136,7 @@ export function reconcileGdtInvoicesWithLedger(params: {
       continue
     }
 
-    matchedLedgerIds.add(ledger.id)
-    const lPre = Math.round(Number(ledger.preTaxAmount ?? 0))
-    const lVat = Math.round(Number(ledger.vatAmount ?? 0))
-    const lTot = Math.round(Number(ledger.convertedTotalVnd ?? ledger.totalAmount ?? lPre + lVat))
+    const { pre: lPre, vat: lVat, tot: lTot } = ledgerAmountsVnd(ledger)
     const diffTot = gdtTot - lTot
     const diffVat = gdtVat - lVat
 
@@ -945,7 +1147,7 @@ export function reconcileGdtInvoicesWithLedger(params: {
         direction: dir,
         taxCode: cpTaxCode,
         counterpartyName: cpName || ledger.merchant || cpTaxCode,
-        symbol: `${g.khmshdon}${g.khhdon}`.trim(),
+        symbol: displaySymbol,
         invoiceNumber: ledger.invoiceNumber || invNoStr,
         issuedDate: issuedDate || (ledger.issuedAt ?? ""),
         gdtPreTaxVnd: gdtPre,
@@ -968,7 +1170,7 @@ export function reconcileGdtInvoicesWithLedger(params: {
         direction: dir,
         taxCode: cpTaxCode,
         counterpartyName: cpName || ledger.merchant || cpTaxCode,
-        symbol: `${g.khmshdon}${g.khhdon}`.trim(),
+        symbol: displaySymbol,
         invoiceNumber: ledger.invoiceNumber || invNoStr,
         issuedDate: issuedDate || (ledger.issuedAt ?? ""),
         gdtPreTaxVnd: gdtPre,
@@ -991,7 +1193,7 @@ export function reconcileGdtInvoicesWithLedger(params: {
         direction: dir,
         taxCode: cpTaxCode,
         counterpartyName: cpName || ledger.merchant || cpTaxCode,
-        symbol: `${g.khmshdon}${g.khhdon}`.trim(),
+        symbol: displaySymbol,
         invoiceNumber: ledger.invoiceNumber || invNoStr,
         issuedDate: issuedDate || (ledger.issuedAt ?? ""),
         gdtPreTaxVnd: gdtPre,
@@ -1012,9 +1214,7 @@ export function reconcileGdtInvoicesWithLedger(params: {
 
   for (const tx of ledgerFiltered) {
     if (matchedLedgerIds.has(tx.id)) continue
-    const lPre = Math.round(Number(tx.preTaxAmount ?? 0))
-    const lVat = Math.round(Number(tx.vatAmount ?? 0))
-    const lTot = Math.round(Number(tx.convertedTotalVnd ?? tx.totalAmount ?? lPre + lVat))
+    const { pre: lPre, vat: lVat, tot: lTot } = ledgerAmountsVnd(tx)
     const mst = (tx.merchantTaxCode ?? "").trim()
     const sym = normalizeSymbolForMatch(undefined, tx.invoiceSymbol)
     items.push({
