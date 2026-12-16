@@ -268,9 +268,16 @@ test("T-Tax macOS Desktop E2E: Liquid Glass UI, Shortcuts, XML Ingest, Approval 
     await expect(page.locator('button:has-text("Quét Ollama cục bộ")').first()).toBeVisible({ timeout: 5_000 })
     await page.screenshot({ path: join(shotDir, "10b-settings-ai.png") })
 
-    // 11. Toggle Light Mode & verify clean Light Liquid Glass
+    // 11. Toggle Dark / Light Mode accurately regardless of initial OS theme & verify Light Liquid Glass
+    const initiallyLight = await page.locator("body").evaluate((el) => el.classList.contains("light"))
     await page.click('[title="Đổi Sáng / Tối"]')
-    await expect(page.locator("body")).toHaveClass(/light/)
+    if (initiallyLight) {
+      await expect(page.locator("body")).not.toHaveClass(/light/)
+      await page.click('[title="Đổi Sáng / Tối"]')
+      await expect(page.locator("body")).toHaveClass(/light/)
+    } else {
+      await expect(page.locator("body")).toHaveClass(/light/)
+    }
     await page.click('[data-nav="dashboard"]')
     await page.waitForTimeout(300)
     await page.screenshot({ path: join(shotDir, "06-dashboard-light.png") })

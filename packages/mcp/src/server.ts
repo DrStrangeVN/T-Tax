@@ -19,9 +19,14 @@ const ResponseFormatSchema = z
   .describe("'markdown' cho trình bày dễ đọc hoặc 'json' cho dữ liệu có cấu trúc")
 
 export interface TTaxMcpServerOptions {
-  defaultWorkspaceId?: string
+  /** Workspace ID or dynamic getter so live workspace switches take effect immediately */
+  defaultWorkspaceId?: string | (() => string | undefined)
   readOnly?: boolean
   onAuditLog?: (entry: { method: string; tool?: string; ok: boolean; durationMs: number; error?: string }) => void
+}
+
+function readDefaultWorkspaceId(opt?: string | (() => string | undefined)): string | undefined {
+  return typeof opt === "function" ? opt() : opt
 }
 
 function fmtVnd(n: number | null | undefined): string {
@@ -72,8 +77,11 @@ function buildServerInstructions(service: TTaxService, defaultWorkspaceId?: stri
     `- ttax_get_cashflow_forecast: Live cash position (TK 111+112), burn rate, runway, recurring bills & 3/6/12-month tax + cashflow forecast.`,
     `- ttax_get_ar_ap_aging: Accounts Receivable (131) & Accounts Payable (331) aging buckets (0-30, 31-60, 61-90, >90 days).`,
     `- ttax_list_assets_depreciation: Fixed Assets (TSCĐ 211) & Prepaid Tools (CCDC 242) depreciation schedule.`,
+    `- ttax_get_pit_declaration_05 / ttax_post_pit_payroll: Vietnam PIT 05/KK-TNCN & 05/QTT-TNCN declarations (2026 NQ 110/2025 15.5M/6.2M 5-bracket progressive & 10% non-contract).`,
+    `- ttax_list_inventory_stock / ttax_record_inventory_movement: Stock Card (TK 152/156) with Weighted-Average/FIFO costing & automatic COGS (Nợ 632 / Có 156).`,
+    `- ttax_receive_crm_invoice / ttax_import_crm_invoices: Idempotent T-CRM (:18820) -> T-Tax invoice bridge deduplicated by crmInvoiceId.`,
     `- ttax_list_counterparties / ttax_list_smart_rules: MST risk registry & auto-categorization rules.`,
-    `- Write tools (enforcing lockDate & ∑Nợ=∑Có): ttax_create_transaction, ttax_create_journal_voucher, ttax_apply_smart_rule.`
+    `- Write tools (enforcing lockDate & ∑Nợ=∑Có): ttax_create_transaction, ttax_create_journal_voucher, ttax_apply_smart_rule, ttax_post_pit_payroll, ttax_record_inventory_movement, ttax_receive_crm_invoice, ttax_import_crm_invoices.`
   ].join("\n")
 }
 
@@ -294,6 +302,73 @@ export const TTAX_MCP_TOOL_CATALOG: TTaxMcpToolDescriptor[] = [
       pattern: "Amazon",
       assign_category_code: "software"
     }
+  },
+  {
+    name: "ttax_get_pit_declaration_05",
+    title: "Tờ khai Thuế TNCN Mẫu 05/KK-TNCN & 05/QTT-TNCN",
+    description: "Tính tờ khai khấu trừ/quyết toán thuế TNCN theo NQ 110/2025 (15,5tr/6,2tr, 5 bậc) và khấu trừ 10% vãng lai.",
+    readOnly: true,
+    category: "analytics",
+    sampleArgs: { form_code: "05/KK-TNCN", response_format: "markdown" }
+  },
+  {
+    name: "ttax_post_pit_payroll",
+    title: "Tính lương & Khấu trừ Thuế TNCN (TK 334/3335)",
+    description: "Ghi nhận bảng lương tháng, tự tính giảm trừ gia cảnh, thuế TNCN và định khoản VAS Nợ 642/Có 334, Nợ 334/Có 3335.",
+    readOnly: false,
+    category: "write",
+    sampleArgs: {
+      employee_name: "Nguyễn Văn A",
+      period_ym: new Date().toISOString().slice(0, 7),
+      gross_income_vnd: 35000000,
+      social_insurance_vnd: 3500000,
+      dependent_count: 1
+    }
+  },
+  {
+    name: "ttax_list_inventory_stock",
+    title: "Sổ Tồn kho & Thẻ kho (TK 152/156)",
+    description: "Liệt kê tồn kho vật tư/hàng hóa (Bình quân gia quyền / FIFO) và thẻ kho chi tiết theo mã SKU.",
+    readOnly: true,
+    category: "read",
+    sampleArgs: { response_format: "markdown" }
+  },
+  {
+    name: "ttax_record_inventory_movement",
+    title: "Nhập / Xuất kho & Hạch toán Giá vốn (Nợ 632 / Có 156)",
+    description: "Ghi nhận phiếu nhập/xuất kho theo FIFO hoặc Bình quân gia quyền và tự động hạch toán bút toán giá vốn Nợ 632 / Có 156.",
+    readOnly: false,
+    category: "write",
+    sampleArgs: {
+      sku: "SP-001",
+      movement_type: "out",
+      movement_date: new Date().toISOString().slice(0, 10),
+      quantity: 1
+    }
+  },
+  {
+    name: "ttax_receive_crm_invoice",
+    title: "Nhận Hóa đơn từ T-CRM (Idempotent)",
+    description: "Nhận 1 hóa đơn bán ra từ T-CRM, ánh xạ MST/dòng hàng/VAT/thanh toán và chống trùng theo crmInvoiceId.",
+    readOnly: false,
+    category: "write",
+    sampleArgs: {
+      crm_invoice_id: "CRM-INV-2026-001",
+      customer_name: "Công ty Khách hàng Demo",
+      customer_tax_code: "0319998888",
+      pre_tax_amount: 10000000,
+      vat_rate_code: "8%"
+    }
+  },
+  {
+    name: "ttax_import_crm_invoices",
+    title: "Đồng bộ Hóa đơn hàng loạt từ T-CRM (:18820)",
+    description: "Kéo danh sách hóa đơn từ T-CRM localhost (:18820) hoặc nạp lô JSON hóa đơn CRM chống trùng theo crmInvoiceId.",
+    readOnly: false,
+    category: "write",
+    sampleArgs: {
+      crm_base_url: "http://127.0.0.1:18820"
+    }
   }
 ]
 
@@ -322,6 +397,7 @@ export const TTAX_MCP_PROMPTS_CATALOG = [
  * Factory returning a fresh McpServer instance per stdio connection or HTTP request (MCP SDK v2 best practice).
  */
 export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOptions = {}): McpServer {
+  const getDefaultWs = (): string | undefined => readDefaultWorkspaceId(opts.defaultWorkspaceId)
   const server = new McpServer(
     {
       name: "t-tax-mcp-server",
@@ -331,7 +407,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
         "Local-first Vietnam accounting, TT78/ND70 e-invoice, VAS ledger, tax risk audit, cashflow forecast & AR/AP MCP server."
     },
     {
-      instructions: buildServerInstructions(service, opts.defaultWorkspaceId)
+      instructions: buildServerInstructions(service, getDefaultWs())
     }
   )
 
@@ -391,7 +467,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_get_financial_overview", ({ workspace_id, date_from, date_to, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const stats = service.getDashboardStats(wsId, date_from, date_to)
       const md = [
         `# Tổng quan Tài chính & Thuế (${date_from || "Đầu kỳ"} → ${date_to || "Hiện tại"})`,
@@ -427,7 +503,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_list_transactions", (args) => {
-      const wsId = resolveWorkspaceId(service, args.workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, args.workspace_id, getDefaultWs())
       const res = service.listTransactions(wsId, {
         search: args.search,
         direction: args.direction,
@@ -488,7 +564,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_get_transaction", ({ workspace_id, transaction_id, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const detail = service.getTransactionDetail(wsId, transaction_id)
       if (!detail) {
         throw new Error(`Không tìm thấy giao dịch ID "${transaction_id}". Hãy dùng ttax_list_transactions để tìm ID hợp lệ.`)
@@ -525,7 +601,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_search_global", ({ workspace_id, query, limit, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const raw = service.searchGlobal(wsId, query)
       const res = {
         transactions: raw.transactions.slice(0, limit),
@@ -560,7 +636,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_get_trial_balance", ({ workspace_id, date_from, date_to, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const rows = service.getTrialBalance(wsId, { dateFrom: date_from, dateTo: date_to })
       const totals = rows.reduce(
         (acc, r) => ({
@@ -604,7 +680,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_get_account_ledger", ({ workspace_id, account_code, date_from, date_to, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const ledger = service.getAccountLedger(wsId, account_code, { dateFrom: date_from, dateTo: date_to })
       const md = [
         `# Sổ chi tiết TK ${ledger.accountCode} — ${ledger.accountName}`,
@@ -633,7 +709,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_run_tax_audit", ({ workspace_id, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const report = service.runTaxAudit(wsId)
       const md = [
         `# Báo cáo Kiểm toán Rủi ro Thuế (Điểm tuân thủ: ${report.healthScore}/100)`,
@@ -663,7 +739,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_get_cashflow_forecast", ({ workspace_id, months, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const cf = service.getCashflowAnalytics(wsId, months)
       const md = [
         `# Phân tích Dòng tiền & Dự báo ${months} tháng`,
@@ -697,7 +773,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_get_ar_ap_aging", ({ workspace_id, as_of_date, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const report = service.getArApAging(wsId, as_of_date)
       const md = [
         `# Báo cáo Công nợ AR/AP (tính đến ${report.asOfDate})`,
@@ -726,7 +802,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_list_assets_depreciation", ({ workspace_id, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const assets = service.listFixedAssets(wsId)
       const md = [
         `# Danh mục TSCĐ & CCDC (${assets.length})`,
@@ -752,7 +828,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_list_counterparties", ({ workspace_id, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const counterparties = service.listCounterparties(wsId)
       const md = [
         `# Đối tác MST (${counterparties.length})`,
@@ -778,7 +854,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
     },
     wrap("ttax_list_smart_rules", ({ workspace_id, response_format }) => {
-      const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
       const rules = service.listSmartRules(wsId)
       const md = [
         `# Quy tắc Định khoản Tự động (${rules.length})`,
@@ -811,7 +887,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     wrap(
       "ttax_get_financial_statements",
       ({ workspace_id, date_from, date_to, compare_date_from, compare_date_to, response_format }) => {
-        const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+        const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
         const report = service.getFinancialStatements(wsId, {
           dateFrom: date_from,
           dateTo: date_to,
@@ -871,7 +947,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
         adjust_increase_38_vnd,
         response_format
       }) => {
-        const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+        const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
         const vat = service.getVatDeclaration01(wsId, {
           dateFrom: date_from,
           dateTo: date_to,
@@ -930,7 +1006,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
         provisional_cit_paid_vnd,
         response_format
       }) => {
-        const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+        const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
         const cit = service.getCitDeclaration03(wsId, {
           dateFrom: date_from,
           dateTo: date_to,
@@ -972,7 +1048,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     wrap(
       "ttax_get_hkd_declaration_01_cnkd",
       ({ workspace_id, date_from, date_to, primary_sector, annual_exempt_threshold_vnd, response_format }) => {
-        const wsId = resolveWorkspaceId(service, workspace_id, opts.defaultWorkspaceId)
+        const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
         const hkd = service.getHkdDeclaration01Cnkd(wsId, {
           dateFrom: date_from,
           dateTo: date_to,
@@ -990,6 +1066,91 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
         return formatResult(response_format, md, hkd as unknown as Record<string, unknown>)
       }
     )
+  )
+
+  // ---- 13f. ttax_get_pit_declaration_05 ----
+  server.registerTool(
+    "ttax_get_pit_declaration_05",
+    {
+      title: "Get Vietnam PIT Return (05/KK-TNCN & 05/QTT-TNCN)",
+      description:
+        "Compute Vietnam Personal Income Tax withholding declaration (05/KK-TNCN) or annual finalization (05/QTT-TNCN) with 2026 NQ 110/2025 family deductions (15.5M/6.2M, 5 progressive brackets) and 10% non-contract withholding.",
+      inputSchema: z.strictObject({
+        workspace_id: z.string().optional(),
+        form_code: z.enum(["05/KK-TNCN", "05/QTT-TNCN"]).optional(),
+        tax_period_type: z.enum(["monthly", "quarterly", "annual"]).optional(),
+        period_ym: z.string().optional().describe("YYYY-MM for monthly return"),
+        year: z.number().int().min(2020).max(2050).optional(),
+        period_number: z.number().int().min(1).max(12).optional(),
+        response_format: ResponseFormatSchema
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    wrap(
+      "ttax_get_pit_declaration_05",
+      ({ workspace_id, form_code, tax_period_type, period_ym, year, period_number, response_format }) => {
+        const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
+        const pit = service.getPitDeclaration05(wsId, {
+          formCode: form_code,
+          taxPeriodType: tax_period_type,
+          periodYm: period_ym,
+          year,
+          periodNumber: period_number
+        })
+        const md = [
+          `# Tờ khai Thuế TNCN ${pit.formCode} (${pit.periodLabel} · ${pit.periodFromDmy} – ${pit.periodToDmy})`,
+          `- **Chế độ pháp lý:** ${pit.lawRegime} (Giảm trừ bản thân ${fmtVnd(pit.personalDeductionMonthlyVnd)} · NPT ${fmtVnd(pit.dependentDeductionMonthlyVnd)}/tháng)`,
+          `- **Số lao động:** ${pit.totalEmployees} (HĐLĐ lũy tiến: ${pit.progressiveEmployees} · Vãng lai 10%: ${pit.nonContractEmployees} · Không cư trú 20%: ${pit.nonResidentEmployees})`,
+          `- **Tổng TN chịu thuế:** ${fmtVnd(pit.totalGrossIncomeVnd)} · **TN tính thuế:** ${fmtVnd(pit.totalTaxableIncomeVnd)}`,
+          `- **Tổng thuế TNCN đã khấu trừ:** **${fmtVnd(pit.totalPitWithheldVnd)}** (Lũy tiến: ${fmtVnd(pit.progressivePitVnd)} · 10%: ${fmtVnd(pit.flat10PitVnd)})`
+        ].join("\n")
+        return formatResult(response_format, md, pit as unknown as Record<string, unknown>)
+      }
+    )
+  )
+
+  // ---- 13g. ttax_list_inventory_stock ----
+  server.registerTool(
+    "ttax_list_inventory_stock",
+    {
+      title: "List Inventory Stock & Stock Card (TK 152/156)",
+      description:
+        "List all inventory items (TK 152/156) with quantity on hand, weighted-average/FIFO unit cost and valuation, or fetch the detailed Stock Card for a specific item_id or sku.",
+      inputSchema: z.strictObject({
+        workspace_id: z.string().optional(),
+        item_id: z.string().optional().describe("Optional item ID for detailed Stock Card"),
+        sku: z.string().optional().describe("Optional item SKU for detailed Stock Card"),
+        date_from: z.string().optional(),
+        date_to: z.string().optional(),
+        response_format: ResponseFormatSchema
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    wrap("ttax_list_inventory_stock", ({ workspace_id, item_id, sku, date_from, date_to, response_format }) => {
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
+      const items = service.listInventoryItems(wsId)
+      if (item_id || sku) {
+        const match = items.find((i) => (item_id ? i.id === item_id : i.sku.toLowerCase() === sku!.toLowerCase()))
+        if (!match) throw new Error(`Không tìm thấy mã hàng "${item_id || sku}".`)
+        const card = service.getInventoryStockCard(wsId, match.id, { dateFrom: date_from, dateTo: date_to })
+        const md = [
+          `# Thẻ kho ${card.item.sku} — ${card.item.name} (${card.item.costingMethod === "fifo" ? "FIFO" : "Bình quân gia quyền"})`,
+          `- **TK Kho / Giá vốn:** ${card.item.accountCode} / ${card.item.cogsAccountCode}`,
+          `- **Tồn đầu:** ${card.openingQty} (${fmtVnd(card.openingValueVnd)}) · **Nhập:** ${card.totalInQty} (${fmtVnd(card.totalInValueVnd)}) · **Xuất:** ${card.totalOutQty} (${fmtVnd(card.totalOutValueVnd)})`,
+          `- **Tồn cuối:** **${card.closingQty} ${card.item.unit}** · **Giá trị:** **${fmtVnd(card.closingValueVnd)}**`
+        ].join("\n")
+        return formatResult(response_format, md, card as unknown as Record<string, unknown>)
+      }
+      const totalValue = items.reduce((s, i) => s + i.totalValueVnd, 0)
+      const md = [
+        `# Tồn kho Vật tư & Hàng hóa TK 152/156 (${items.length} mã · Tổng giá trị: **${fmtVnd(totalValue)}**)`,
+        ...items.map(
+          (i) =>
+            `- **${i.sku}** ${i.name} (TK ${i.accountCode}/${i.cogsAccountCode}, ${i.costingMethod}) | Tồn: **${i.quantityOnHand} ${i.unit}** | ĐG BQ: ${fmtVnd(i.averageUnitCostVnd)} | Giá trị: **${fmtVnd(i.totalValueVnd)}**`
+        )
+      ].join("\n")
+      return formatResult(response_format, md, { count: items.length, totalValueVnd: totalValue, items })
+    })
   )
 
   // ---- Write Tools (guarded by opts.readOnly) ----
@@ -1022,7 +1183,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
       },
       wrap("ttax_create_transaction", async (args) => {
-        const wsId = resolveWorkspaceId(service, args.workspace_id, opts.defaultWorkspaceId)
+        const wsId = resolveWorkspaceId(service, args.workspace_id, getDefaultWs())
         const total = args.total_amount ?? args.pre_tax_amount + args.vat_amount
         const created = await service.createManualTransaction(wsId, {
           name: args.name,
@@ -1075,7 +1236,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
       },
       wrap("ttax_create_journal_voucher", (args) => {
-        const wsId = resolveWorkspaceId(service, args.workspace_id, opts.defaultWorkspaceId)
+        const wsId = resolveWorkspaceId(service, args.workspace_id, getDefaultWs())
         const entry = service.createManualJournalEntry(wsId, {
           voucherNo: args.voucher_no,
           voucherDate: args.voucher_date,
@@ -1112,7 +1273,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
       },
       wrap("ttax_apply_smart_rule", (args) => {
-        const wsId = resolveWorkspaceId(service, args.workspace_id, opts.defaultWorkspaceId)
+        const wsId = resolveWorkspaceId(service, args.workspace_id, getDefaultWs())
         const rule = service.upsertSmartRule(wsId, {
           name: args.name,
           matchField: args.match_field,
@@ -1126,6 +1287,288 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
         return formatResult("json", `Đã tạo quy tắc ${rule.name}`, { rule, updatedCount: applied.updatedCount })
       })
     )
+
+    // 17. ttax_post_pit_payroll
+    server.registerTool(
+      "ttax_post_pit_payroll",
+      {
+        title: "Post Monthly Payroll & PIT Withholding",
+        description:
+          "Record monthly employee salary/income, automatically calculate Vietnam PIT (2026 NQ 110/2025 5-bracket progressive or 10% non-contract withholding), and post balanced VAS payroll journal entries (642/334/3335/3383).",
+        inputSchema: z.strictObject({
+          workspace_id: z.string().optional(),
+          employee_id: z.string().optional().describe("Existing PitEmployee ID; if omitted, auto-creates/matches by employee_code or employee_name"),
+          employee_code: z.string().optional(),
+          employee_name: z.string().optional(),
+          employee_tax_code: z.string().optional(),
+          contract_type: z.enum(["labor_contract", "non_contract", "non_resident"]).default("labor_contract"),
+          period_ym: z.string().describe("YYYY-MM"),
+          gross_income_vnd: z.number().min(0),
+          non_taxable_allowance_vnd: z.number().min(0).default(0),
+          social_insurance_vnd: z.number().min(0).default(0),
+          dependent_count: z.number().int().min(0).default(0),
+          has_commitment_08: z.boolean().default(false),
+          post_journal: z.boolean().default(true)
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+      },
+      wrap("ttax_post_pit_payroll", (args) => {
+        const wsId = resolveWorkspaceId(service, args.workspace_id, getDefaultWs())
+        let employeeId = args.employee_id
+        if (!employeeId) {
+          const existing = service.listPitEmployees(wsId).find(
+            (e) =>
+              (args.employee_code && e.code === args.employee_code) ||
+              (args.employee_name && e.fullName.toLowerCase() === args.employee_name.trim().toLowerCase())
+          )
+          if (existing) {
+            employeeId = existing.id
+          } else {
+            if (!args.employee_name?.trim()) {
+              throw new Error("Cần cung cấp employee_id hoặc employee_name để hạch toán lương TNCN.")
+            }
+            const createdEmp = service.upsertPitEmployee(wsId, {
+              code: args.employee_code,
+              fullName: args.employee_name,
+              taxCode: args.employee_tax_code,
+              contractType: args.contract_type,
+              dependentCount: args.dependent_count,
+              baseSalaryVnd: args.gross_income_vnd
+            })
+            employeeId = createdEmp.id
+          }
+        }
+        const entry = service.postPitPayrollEntry(wsId, {
+          employeeId,
+          periodYm: args.period_ym,
+          grossIncomeVnd: args.gross_income_vnd,
+          nonTaxableAllowanceVnd: args.non_taxable_allowance_vnd,
+          socialInsuranceVnd: args.social_insurance_vnd,
+          dependentCount: args.dependent_count,
+          hasCommitment08: args.has_commitment_08,
+          postJournal: args.post_journal
+        })
+        return formatResult(
+          "json",
+          `Đã hạch toán lương & TNCN ${entry.employeeName} (${entry.periodYm}): khấu trừ ${fmtVnd(entry.pitWithheldVnd)}`,
+          entry as unknown as Record<string, unknown>
+        )
+      })
+    )
+
+    // 18. ttax_record_inventory_movement
+    server.registerTool(
+      "ttax_record_inventory_movement",
+      {
+        title: "Record Inventory Movement & Auto COGS (Nợ 632 / Có 156)",
+        description:
+          "Record stock-in, stock-out, or adjustment for an inventory SKU (creating the item automatically if sku & item_name are provided) using FIFO or Weighted-Average costing and automatically posting COGS (Nợ 632 / Có 156/152) on stock-out.",
+        inputSchema: z.strictObject({
+          workspace_id: z.string().optional(),
+          item_id: z.string().optional(),
+          sku: z.string().optional(),
+          item_name: z.string().optional(),
+          unit: z.string().optional(),
+          account_code: z.string().optional().describe("Stock account: 156 or 152 (default 156)"),
+          costing_method: z.enum(["weighted_average", "fifo"]).optional(),
+          movement_type: z.enum(["in", "out", "adjustment"]),
+          movement_date: z.string().optional().describe("YYYY-MM-DD"),
+          quantity: z.number(),
+          unit_cost_vnd: z.number().min(0).optional(),
+          counter_account: z.string().optional(),
+          post_journal: z.boolean().default(true),
+          note: z.string().optional()
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+      },
+      wrap("ttax_record_inventory_movement", (args) => {
+        const wsId = resolveWorkspaceId(service, args.workspace_id, getDefaultWs())
+        let itemId = args.item_id
+        if (!itemId) {
+          if (!args.sku?.trim()) throw new Error("Cần cung cấp item_id hoặc sku.")
+          const existing = service.listInventoryItems(wsId).find((i) => i.sku.toLowerCase() === args.sku!.trim().toLowerCase())
+          if (existing) {
+            itemId = existing.id
+          } else {
+            const created = service.upsertInventoryItem(wsId, {
+              sku: args.sku.trim(),
+              name: args.item_name?.trim() || args.sku.trim(),
+              unit: args.unit,
+              accountCode: args.account_code || "156",
+              costingMethod: args.costing_method || "weighted_average"
+            })
+            itemId = created.id
+          }
+        }
+        const res = service.recordInventoryMovement(wsId, {
+          itemId,
+          movementType: args.movement_type,
+          movementDate: args.movement_date || new Date().toISOString().slice(0, 10),
+          quantity: args.quantity,
+          unitCostVnd: args.unit_cost_vnd,
+          counterAccount: args.counter_account,
+          postJournal: args.post_journal,
+          note: args.note
+        })
+        return formatResult(
+          "json",
+          `Đã ghi nhận ${args.movement_type} ${res.movement.quantity} ${res.item.sku} (${fmtVnd(res.movement.totalCostVnd)})`,
+          res as unknown as Record<string, unknown>
+        )
+      })
+    )
+
+    // 19. ttax_receive_crm_invoice
+    const CrmLineSchema = z.strictObject({
+      name: z.string().min(1),
+      sku: z.string().optional(),
+      unit: z.string().optional(),
+      quantity: z.number().optional(),
+      unit_price: z.number().optional(),
+      pre_tax_amount: z.number().optional(),
+      vat_rate: z.union([z.string(), z.number()]).optional(),
+      vat_amount: z.number().optional(),
+      amount: z.number().optional()
+    })
+
+    server.registerTool(
+      "ttax_receive_crm_invoice",
+      {
+        title: "Receive Single T-CRM Invoice (Idempotent)",
+        description:
+          "Receive an outgoing customer invoice from T-CRM, map customer MST, line items, VAT rates, payment method, and post balanced VAS output revenue/VAT journals idempotently (deduplicated by crm_invoice_id).",
+        inputSchema: z.strictObject({
+          workspace_id: z.string().optional(),
+          crm_invoice_id: z.string().min(1).describe("Unique T-CRM invoice identifier for idempotent deduplication"),
+          crm_order_code: z.string().optional(),
+          customer_name: z.string().min(1),
+          customer_tax_code: z.string().optional(),
+          customer_address: z.string().optional(),
+          invoice_symbol: z.string().optional(),
+          invoice_number: z.string().optional(),
+          issued_at: z.string().optional().describe("YYYY-MM-DD"),
+          currency_code: z.string().default("VND"),
+          payment_method: z.string().optional(),
+          payment_status: z.enum(["paid", "unpaid", "partial"]).default("paid"),
+          pre_tax_amount: z.number().min(0).optional(),
+          vat_amount: z.number().min(0).optional(),
+          total_amount: z.number().min(0).optional(),
+          vat_rate_code: z.string().optional(),
+          note: z.string().optional(),
+          lines: z.array(CrmLineSchema).optional()
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+      },
+      wrap("ttax_receive_crm_invoice", async (args) => {
+        const wsId = resolveWorkspaceId(service, args.workspace_id, getDefaultWs())
+        const res = await service.receiveCrmInvoice(wsId, {
+          crmInvoiceId: args.crm_invoice_id,
+          crmOrderCode: args.crm_order_code,
+          customerName: args.customer_name,
+          customerTaxCode: args.customer_tax_code,
+          customerAddress: args.customer_address,
+          invoiceSymbol: args.invoice_symbol,
+          invoiceNumber: args.invoice_number,
+          issuedAt: args.issued_at,
+          currencyCode: args.currency_code,
+          paymentMethod: args.payment_method,
+          paymentStatus: args.payment_status,
+          preTaxAmount: args.pre_tax_amount,
+          vatAmount: args.vat_amount,
+          totalAmount: args.total_amount,
+          vatRateCode: args.vat_rate_code,
+          note: args.note,
+          lines: args.lines?.map((l) => ({
+            name: l.name,
+            sku: l.sku,
+            unit: l.unit,
+            quantity: l.quantity,
+            unitPrice: l.unit_price,
+            preTaxAmount: l.pre_tax_amount,
+            vatRate: l.vat_rate,
+            vatAmount: l.vat_amount,
+            amount: l.amount
+          }))
+        })
+        return formatResult(
+          "json",
+          res.status === "duplicate"
+            ? `Hóa đơn T-CRM ${res.crmInvoiceId} đã tồn tại (bỏ qua trùng lặp, tx=${res.transactionId})`
+            : `Đã đồng bộ hóa đơn T-CRM ${res.crmInvoiceId} → giao dịch ${res.transactionId} (${fmtVnd(res.totalAmount)})`,
+          res as unknown as Record<string, unknown>
+        )
+      })
+    )
+
+    // 20. ttax_import_crm_invoices
+    server.registerTool(
+      "ttax_import_crm_invoices",
+      {
+        title: "Batch Import Invoices from T-CRM (:18820)",
+        description:
+          "Import a batch of outgoing invoices from a local T-CRM server (default http://127.0.0.1:18820, strictly localhost) or an inline invoices array, deduplicated idempotently by crmInvoiceId.",
+        inputSchema: z.strictObject({
+          workspace_id: z.string().optional(),
+          crm_base_url: z.string().optional().describe("Localhost T-CRM base URL (default http://127.0.0.1:18820)"),
+          bearer_token: z.string().optional(),
+          date_from: z.string().optional(),
+          date_to: z.string().optional(),
+          invoices: z
+            .array(
+              z.strictObject({
+                crmInvoiceId: z.string().min(1),
+                crmOrderCode: z.string().optional(),
+                customerName: z.string().min(1),
+                customerTaxCode: z.string().optional(),
+                customerAddress: z.string().optional(),
+                invoiceSymbol: z.string().optional(),
+                invoiceNumber: z.string().optional(),
+                issuedAt: z.string().optional(),
+                currencyCode: z.string().optional(),
+                paymentMethod: z.string().optional(),
+                paymentStatus: z.enum(["paid", "unpaid", "partial"]).optional(),
+                preTaxAmount: z.number().min(0).optional(),
+                vatAmount: z.number().min(0).optional(),
+                totalAmount: z.number().min(0).optional(),
+                vatRateCode: z.string().optional(),
+                note: z.string().optional(),
+                lines: z
+                  .array(
+                    z.strictObject({
+                      name: z.string().min(1),
+                      sku: z.string().optional(),
+                      unit: z.string().optional(),
+                      quantity: z.number().optional(),
+                      unitPrice: z.number().optional(),
+                      preTaxAmount: z.number().optional(),
+                      vatRate: z.union([z.string(), z.number()]).optional(),
+                      vatAmount: z.number().optional(),
+                      amount: z.number().optional()
+                    })
+                  )
+                  .optional()
+              })
+            )
+            .optional()
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+      },
+      wrap("ttax_import_crm_invoices", async (args) => {
+        const wsId = resolveWorkspaceId(service, args.workspace_id, getDefaultWs())
+        const res = await service.importCrmInvoices(wsId, {
+          crmBaseUrl: args.crm_base_url,
+          bearerToken: args.bearer_token,
+          dateFrom: args.date_from,
+          dateTo: args.date_to,
+          invoices: args.invoices
+        })
+        return formatResult(
+          "json",
+          `Đồng bộ T-CRM hoàn tất: nạp mới ${res.imported}, bỏ qua trùng ${res.skippedDuplicates}, lỗi ${res.errors.length}`,
+          res as unknown as Record<string, unknown>
+        )
+      })
+    )
   }
 
   // ---- Resources (6 static & template resources) ----
@@ -1134,7 +1577,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     "ttax://workspace/info",
     { title: "Workspace Info", description: "Active T-Tax workspace metadata, MST, regime and lockDate", mimeType: "application/json" },
     async (uri) => {
-      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, undefined, getDefaultWs())
       const ws = service.listWorkspaces().find((w) => w.id === wsId)
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(ws ?? {}, null, 2) }] }
     }
@@ -1145,7 +1588,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     "ttax://tax/vat-summary",
     { title: "VAT Summary", description: "Current workspace VAT output, input and net payable summary", mimeType: "application/json" },
     async (uri) => {
-      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, undefined, getDefaultWs())
       const s = service.getDashboardStats(wsId)
       const payload = { outputVat: s.outputVat, inputVat: s.inputVat, vatPayable: s.vatPayable, revenuePreTax: s.revenuePreTax, expensePreTax: s.expensePreTax }
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(payload, null, 2) }] }
@@ -1157,7 +1600,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     "ttax://audit/anomalies",
     { title: "Tax Risk Audit Report", description: "Live Vietnam tax risk & anomaly findings for active workspace", mimeType: "application/json" },
     async (uri) => {
-      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, undefined, getDefaultWs())
       const report = service.runTaxAudit(wsId)
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(report, null, 2) }] }
     }
@@ -1168,7 +1611,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     "ttax://reports/cashflow-forecast",
     { title: "Cashflow Forecast", description: "Live cash balance, burn rate, runway and 6-month forecast", mimeType: "application/json" },
     async (uri) => {
-      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, undefined, getDefaultWs())
       const cf = service.getCashflowAnalytics(wsId, 6)
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(cf, null, 2) }] }
     }
@@ -1179,7 +1622,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     "ttax://reports/financial-statements",
     { title: "VAS Financial Statements", description: "Live Income Statement (B02-DN), Balance Sheet (B01-DN) & Direct Cash Flow Statement (B03-DN)", mimeType: "application/json" },
     async (uri) => {
-      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, undefined, getDefaultWs())
       const fs = service.getFinancialStatements(wsId)
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(fs, null, 2) }] }
     }
@@ -1190,7 +1633,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     "ttax://reports/cit-declaration-03",
     { title: "CIT Finalization 03/TNDN", description: "Live Vietnam CIT Finalization Form 03/TNDN with auto B4 non-deductible add-backs and NĐ 91/2022 80% rule check", mimeType: "application/json" },
     async (uri) => {
-      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, undefined, getDefaultWs())
       const cit = service.getCitDeclaration03(wsId)
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(cit, null, 2) }] }
     }
@@ -1201,7 +1644,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     "ttax://reports/hkd-declaration-01-cnkd",
     { title: "HKD Tax Return 01/CNKD", description: "Live Vietnam Household Business Return Form 01/CNKD with 500M exempt & 1B POS e-invoice threshold progress", mimeType: "application/json" },
     async (uri) => {
-      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, undefined, getDefaultWs())
       const hkd = service.getHkdDeclaration01Cnkd(wsId)
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(hkd, null, 2) }] }
     }
@@ -1220,7 +1663,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     "transaction-by-id",
     new ResourceTemplate("ttax://transactions/{transactionId}", {
       list: async () => {
-        const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+        const wsId = resolveWorkspaceId(service, undefined, getDefaultWs())
         const { rows } = service.listTransactions(wsId, { limit: 15, offset: 0 })
         return {
           resources: rows.map((r) => ({
@@ -1235,7 +1678,7 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
     async (uri, { transactionId }) => {
       const id = String(transactionId ?? "").trim()
       if (!id) throw new ProtocolError(ProtocolErrorCode.InvalidParams, "transactionId is required")
-      const wsId = resolveWorkspaceId(service, undefined, opts.defaultWorkspaceId)
+      const wsId = resolveWorkspaceId(service, undefined, getDefaultWs())
       const detail = service.getTransactionDetail(wsId, id)
       if (!detail) throw new ResourceNotFoundError(uri.href)
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(detail, null, 2) }] }

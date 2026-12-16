@@ -170,6 +170,39 @@ export interface CitCounterpartyInput {
 }
 
 /**
+ * Suggests Vietnam CIT SME preferential rate under CIT Law 67/2025/QH15:
+ * - Annual revenue <= 3B VND: 15% (micro enterprise)
+ * - 3B < Annual revenue <= 50B VND: 17% (small enterprise)
+ * - Annual revenue > 50B VND: 20% (standard)
+ */
+export function suggestCitSmeRate(annualRevenueVnd: number): {
+  ratePct: 15 | 17 | 20
+  tier: "micro_15" | "small_17" | "standard_20"
+  label: string
+} {
+  const rev = Math.max(0, Math.round(Number(annualRevenueVnd) || 0))
+  if (rev <= 3_000_000_000) {
+    return {
+      ratePct: 15,
+      tier: "micro_15",
+      label: "DN siêu nhỏ (DT năm ≤ 3 tỷ — 15% theo Luật 67/2025/QH15)"
+    }
+  }
+  if (rev <= 50_000_000_000) {
+    return {
+      ratePct: 17,
+      tier: "small_17",
+      label: "DN nhỏ (3 tỷ < DT năm ≤ 50 tỷ — 17% theo Luật 67/2025/QH15)"
+    }
+  }
+  return {
+    ratePct: 20,
+    tier: "standard_20",
+    label: "Thuế suất phổ thông (DT năm > 50 tỷ — 20%)"
+  }
+}
+
+/**
  * Computes Vietnam Corporate Income Tax Finalization Return Form 03/TNDN
  * (TT 80/2021/TT-BTC, CIT Law 67/2025/QH15 SME 15%/17%/20% rates, Decree 91/2022 80% provisional check).
  * Automatically extracts non-deductible expense add-backs (Box [B4]) from ledger transactions.
@@ -193,6 +226,7 @@ export function computeCitDeclaration03(params: {
   manualDownwardAdjustmentVnd?: number
   nonCashThresholdOverrideVnd?: number
   provisionalUsesManualOverride?: boolean
+  annualRevenueForSmeVnd?: number
 }): CitDeclaration03Report {
   const year = params.fiscalYear || new Date().getFullYear()
   const periodFromDmy = params.dateFrom
@@ -203,9 +237,24 @@ export function computeCitDeclaration03(params: {
     : `31/12/${year}`
   const periodLabel = params.dateFrom || params.dateTo ? `${params.dateFrom ?? "..."} → ${params.dateTo ?? "..."}` : `Năm ${year}`
 
+  const smeRevenueBasis =
+    params.annualRevenueForSmeVnd !== undefined
+      ? Math.max(0, Math.round(params.annualRevenueForSmeVnd))
+      : Math.max(0, Math.round(params.financialStatements.incomeStatement.revenueNetVnd))
+  const smeSuggestion = suggestCitSmeRate(smeRevenueBasis)
+
   const allowedRates = [15, 17, 20]
-  const rawRate = Number(params.citRatePct ?? 20)
-  const citRatePct = allowedRates.includes(rawRate) ? rawRate : rawRate > 0 && rawRate <= 50 ? rawRate : 20
+  const rawRate = params.citRatePct !== undefined ? Number(params.citRatePct) : smeSuggestion.ratePct
+  const citRatePct = allowedRates.includes(rawRate) ? rawRate : rawRate > 0 && rawRate <= 50 ? rawRate : smeSuggestion.ratePct
+
+  let smeRateMismatchWarning: string | null = null
+  if (smeRevenueBasis > 0 && citRatePct !== smeSuggestion.ratePct) {
+    if (citRatePct < smeSuggestion.ratePct) {
+      smeRateMismatchWarning = `Cảnh báo Luật 67/2025/QH15: Doanh thu năm ${smeRevenueBasis.toLocaleString("vi-VN")} đ vượt trần áp dụng thuế suất ${citRatePct}%; mức phù hợp là ${smeSuggestion.ratePct}% (${smeSuggestion.label}).`
+    } else {
+      smeRateMismatchWarning = `Gợi ý tối ưu Luật 67/2025/QH15: Doanh thu năm ${smeRevenueBasis.toLocaleString("vi-VN")} đ đủ điều kiện thuế suất ưu đãi ${smeSuggestion.ratePct}% (${smeSuggestion.label}) thay vì ${citRatePct}%.`
+    }
+  }
 
   const catMap = new Map(params.categories.map((c) => [c.code, c]))
   const cpMap = new Map(params.counterparties.map((c) => [c.taxCode.trim(), c]))
@@ -442,6 +491,9 @@ export function computeCitDeclaration03(params: {
     periodToDmy,
     periodLabel,
     citRatePct,
+    suggestedSmeCitRatePct: smeSuggestion.ratePct,
+    suggestedSmeTierLabel: smeSuggestion.label,
+    smeRateMismatchWarning,
     a1AccountingProfitBeforeTaxVnd: a1,
     b1TotalUpwardAdjustmentsVnd: b1,
     b4AutoNonDeductibleExpensesVnd: b4Auto,
@@ -563,6 +615,7 @@ export function computeHkdDeclaration01Cnkd(params: {
   primarySector: HkdTaxSectorCode
   transactions: HkdTxInput[]
   ytdRevenueVnd?: number
+  ytdPriorRevenueVnd?: number
   annualExemptThresholdVnd?: number
   cashRegisterThresholdVnd?: number
   sectorAccountTotals?: Partial<Record<HkdTaxSectorCode, { revenueVnd: number; count: number }>>
@@ -652,16 +705,70 @@ export function computeHkdDeclaration01Cnkd(params: {
     }
   }
 
+  const totalRevenueVnd = HKD_TAX_SECTORS.reduce((s, sec) => s + (revBySector.get(sec.code)?.revenueVnd ?? 0), 0)
+  const explicitPrior =
+    params.ytdPriorRevenueVnd !== undefined ? Math.max(0, Math.round(params.ytdPriorRevenueVnd)) : undefined
+  const minYtdFromPrior = totalRevenueVnd + (explicitPrior ?? 0)
+  const ytdRevenueVnd = Math.max(
+    minYtdFromPrior,
+    Math.round(params.ytdRevenueVnd ?? minYtdFromPrior)
+  )
+  const ytdPriorRevenueVnd =
+    explicitPrior !== undefined ? explicitPrior : Math.max(0, ytdRevenueVnd - totalRevenueVnd)
+  const belowExemptThreshold = annualExemptThresholdVnd > 0 && ytdRevenueVnd <= annualExemptThresholdVnd
+
+  // Luật 149/2025/QH15:
+  // 1) If ytdRevenueVnd <= annualExemptThresholdVnd (500M): BOTH VAT (GTGT) and PIT (TNCN) = 0!
+  // 2) If ytdRevenueVnd > annualExemptThresholdVnd (500M):
+  //    - VAT (GTGT) is calculated on TOTAL revenue (full period revenue × sector VAT rate).
+  //    - PIT (TNCN) is calculated ONLY on the EXCESS revenue above 500M, allocated proportionally across sectors.
+  const remainingAnnualExemptVnd = belowExemptThreshold
+    ? totalRevenueVnd
+    : annualExemptThresholdVnd > 0
+      ? Math.min(totalRevenueVnd, Math.max(0, annualExemptThresholdVnd - ytdPriorRevenueVnd))
+      : 0
+  const periodPitTaxableRevenueVnd = belowExemptThreshold ? 0 : Math.max(0, totalRevenueVnd - remainingAnnualExemptVnd)
+  const periodPitExemptDeductionVnd = Math.max(0, totalRevenueVnd - periodPitTaxableRevenueVnd)
+
+  // Proportional largest-remainder allocation of periodPitTaxableRevenueVnd across active sectors
+  const pitTaxableBySector = new Map<HkdTaxSectorCode, number>()
+  if (!belowExemptThreshold && totalRevenueVnd > 0 && periodPitTaxableRevenueVnd > 0) {
+    const rawShares = HKD_TAX_SECTORS.map((sec) => {
+      const rev = revBySector.get(sec.code)?.revenueVnd ?? 0
+      const exact = (rev * periodPitTaxableRevenueVnd) / totalRevenueVnd
+      const floored = Math.floor(exact)
+      return { code: sec.code, floored, frac: exact - floored, rev }
+    })
+    let remainder = periodPitTaxableRevenueVnd - rawShares.reduce((s, r) => s + r.floored, 0)
+    const sorted = [...rawShares].sort((a, b) => b.frac - a.frac || b.rev - a.rev)
+    for (const item of sorted) {
+      if (remainder <= 0) break
+      if (item.rev > 0) {
+        item.floored += 1
+        remainder -= 1
+      }
+    }
+    for (const item of rawShares) {
+      pitTaxableBySector.set(item.code, item.floored)
+    }
+  } else {
+    for (const sec of HKD_TAX_SECTORS) pitTaxableBySector.set(sec.code, 0)
+  }
+
   const sectors: HkdSectorBreakdownRow[] = HKD_TAX_SECTORS.map((sec) => {
     const slot = revBySector.get(sec.code) ?? { revenueVnd: 0, invoiceCount: 0 }
-    const vatTaxVnd = Math.round((slot.revenueVnd * sec.vatRatePct) / 100)
-    const pitTaxVnd = Math.round((slot.revenueVnd * sec.pitRatePct) / 100)
+    const pitTaxableRevenueVnd = pitTaxableBySector.get(sec.code) ?? 0
+    const pitExemptDeductionVnd = Math.max(0, slot.revenueVnd - pitTaxableRevenueVnd)
+    const vatTaxVnd = belowExemptThreshold ? 0 : Math.round((slot.revenueVnd * sec.vatRatePct) / 100)
+    const pitTaxVnd = belowExemptThreshold ? 0 : Math.round((pitTaxableRevenueVnd * sec.pitRatePct) / 100)
     return {
       sectorCode: sec.code,
       boxCode: boxMap[sec.code],
       label: sec.label,
       accountCode: sec.accountCode,
       revenueVnd: slot.revenueVnd,
+      pitExemptDeductionVnd,
+      pitTaxableRevenueVnd,
       vatRatePct: sec.vatRatePct,
       pitRatePct: sec.pitRatePct,
       vatTaxVnd,
@@ -671,19 +778,19 @@ export function computeHkdDeclaration01Cnkd(params: {
     }
   })
 
-  const totalRevenueVnd = sectors.reduce((s, r) => s + r.revenueVnd, 0)
   const totalVatTaxVnd = sectors.reduce((s, r) => s + r.vatTaxVnd, 0)
   const totalPitTaxVnd = sectors.reduce((s, r) => s + r.pitTaxVnd, 0)
   const totalTaxPayableVnd = totalVatTaxVnd + totalPitTaxVnd
   const totalExpenseVnd = materialsVnd + laborVnd + utilitiesRentVnd + otherExpenseVnd
 
-  const ytdRevenueVnd = Math.max(totalRevenueVnd, Math.round(params.ytdRevenueVnd ?? totalRevenueVnd))
-  const belowExemptThreshold = annualExemptThresholdVnd > 0 && ytdRevenueVnd <= annualExemptThresholdVnd
   const exemptProgressPct =
     annualExemptThresholdVnd > 0 ? Number(Math.min(999, (ytdRevenueVnd / annualExemptThresholdVnd) * 100).toFixed(1)) : 0
   const cashRegisterRequired = cashRegisterThresholdVnd > 0 && ytdRevenueVnd >= cashRegisterThresholdVnd
   const cashRegisterProgressPct =
     cashRegisterThresholdVnd > 0 ? Number(Math.min(999, (ytdRevenueVnd / cashRegisterThresholdVnd) * 100).toFixed(1)) : 0
+  const statutoryNote = belowExemptThreshold
+    ? `Miễn thuế GTGT & TNCN (= 0 đ) theo Luật 149/2025/QH15 vì doanh thu lũy kế năm (${ytdRevenueVnd.toLocaleString("vi-VN")} đ) ≤ ngưỡng ${annualExemptThresholdVnd.toLocaleString("vi-VN")} đ.`
+    : `Áp dụng Luật 149/2025/QH15: Thuế GTGT tính trên toàn bộ doanh thu (${totalRevenueVnd.toLocaleString("vi-VN")} đ); Thuế TNCN chỉ tính trên phần doanh thu vượt ngưỡng miễn trừ (${periodPitTaxableRevenueVnd.toLocaleString("vi-VN")} đ, đã trừ ${periodPitExemptDeductionVnd.toLocaleString("vi-VN")} đ).`
 
   return {
     workspaceName: params.workspaceName,
@@ -701,12 +808,16 @@ export function computeHkdDeclaration01Cnkd(params: {
     totalPitTaxVnd,
     totalTaxPayableVnd,
     ytdRevenueVnd,
+    ytdPriorRevenueVnd,
+    periodPitExemptDeductionVnd,
+    periodPitTaxableRevenueVnd,
     annualExemptThresholdVnd,
     belowExemptThreshold,
     exemptProgressPct,
     cashRegisterThresholdVnd,
     cashRegisterRequired,
     cashRegisterProgressPct,
+    statutoryNote,
     expenseBreakdown: {
       materialsVnd,
       laborVnd,
@@ -779,18 +890,24 @@ export function renderHtkk01CnkdXml(
     </TTinChung>
     <CTieuTKhaiChinh>
       <ct28_DoanhThu>${pp?.revenueVnd ?? 0}</ct28_DoanhThu>
+      <ct28_DoanhThuTinhTNCN>${pp?.pitTaxableRevenueVnd ?? 0}</ct28_DoanhThuTinhTNCN>
       <ct28_ThueGTGT>${pp?.vatTaxVnd ?? 0}</ct28_ThueGTGT>
       <ct28_ThueTNCN>${pp?.pitTaxVnd ?? 0}</ct28_ThueTNCN>
       <ct29_DoanhThu>${dv?.revenueVnd ?? 0}</ct29_DoanhThu>
+      <ct29_DoanhThuTinhTNCN>${dv?.pitTaxableRevenueVnd ?? 0}</ct29_DoanhThuTinhTNCN>
       <ct29_ThueGTGT>${dv?.vatTaxVnd ?? 0}</ct29_ThueGTGT>
       <ct29_ThueTNCN>${dv?.pitTaxVnd ?? 0}</ct29_ThueTNCN>
       <ct30_DoanhThu>${sx?.revenueVnd ?? 0}</ct30_DoanhThu>
+      <ct30_DoanhThuTinhTNCN>${sx?.pitTaxableRevenueVnd ?? 0}</ct30_DoanhThuTinhTNCN>
       <ct30_ThueGTGT>${sx?.vatTaxVnd ?? 0}</ct30_ThueGTGT>
       <ct30_ThueTNCN>${sx?.pitTaxVnd ?? 0}</ct30_ThueTNCN>
       <ct31_DoanhThu>${khac?.revenueVnd ?? 0}</ct31_DoanhThu>
+      <ct31_DoanhThuTinhTNCN>${khac?.pitTaxableRevenueVnd ?? 0}</ct31_DoanhThuTinhTNCN>
       <ct31_ThueGTGT>${khac?.vatTaxVnd ?? 0}</ct31_ThueGTGT>
       <ct31_ThueTNCN>${khac?.pitTaxVnd ?? 0}</ct31_ThueTNCN>
       <ct32_TongDoanhThu>${report.totalRevenueVnd}</ct32_TongDoanhThu>
+      <ct32_DoanhThuMienTruTNCN>${report.periodPitExemptDeductionVnd ?? 0}</ct32_DoanhThuMienTruTNCN>
+      <ct32_TongDoanhThuTinhTNCN>${report.periodPitTaxableRevenueVnd ?? 0}</ct32_TongDoanhThuTinhTNCN>
       <ct32_TongThueGTGT>${report.totalVatTaxVnd}</ct32_TongThueGTGT>
       <ct32_TongThueTNCN>${report.totalPitTaxVnd}</ct32_TongThueTNCN>
     </CTieuTKhaiChinh>

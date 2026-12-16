@@ -9,6 +9,12 @@ export {
 } from "./server.js"
 export {
   createTTaxWebMcpHandler,
+  DEFAULT_TTAX_MCP_PORT,
+  isAllowedLocalHost,
+  resolveCanonicalHomeDir,
+  resolveDefaultMcpPort,
+  resolveTHubMcpTokensPath,
+  syncTHubMcpToken,
   TTaxLocalMcpHttpHost,
   type WebMcpHandlerOptions
 } from "./http-host.js"

@@ -495,10 +495,139 @@ export const fixedAssets = sqliteTable(
     department: text("department"),
     status: text("status").notNull().default("active"),
     lastDepreciatedPeriod: text("last_depreciated_period"),
+    disposalDate: text("disposal_date"),
+    disposalProceedsVnd: integer("disposal_proceeds_vnd"),
+    disposalVoucherNo: text("disposal_voucher_no"),
     sourceTransactionId: text("source_transaction_id").references(() => transactions.id, { onDelete: "set null" }),
     createdAt: text("created_at").notNull().default(sql`(CURRENT_TIMESTAMP)`)
   },
   (t) => [index("fa_ws_status_idx").on(t.workspaceId, t.status)]
+)
+
+export const fixedAssetDepreciationRuns = sqliteTable(
+  "fixed_asset_depreciation_runs",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    assetId: text("asset_id")
+      .notNull()
+      .references(() => fixedAssets.id, { onDelete: "cascade" }),
+    periodYm: text("period_ym").notNull(),
+    amountVnd: integer("amount_vnd").notNull().default(0),
+    proratedDays: integer("prorated_days"),
+    daysInMonth: integer("days_in_month"),
+    journalEntryId: text("journal_entry_id").references(() => journalEntries.id, { onDelete: "set null" }),
+    voucherNo: text("voucher_no").notNull(),
+    createdAt: text("created_at").notNull().default(sql`(CURRENT_TIMESTAMP)`)
+  },
+  (t) => [
+    uniqueIndex("fadr_asset_period_uq").on(t.assetId, t.periodYm),
+    index("fadr_ws_period_idx").on(t.workspaceId, t.periodYm)
+  ]
+)
+
+export const pitEmployees = sqliteTable(
+  "pit_employees",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    code: text("code").notNull(),
+    fullName: text("full_name").notNull(),
+    taxCode: text("tax_code"),
+    citizenId: text("citizen_id"),
+    contractType: text("contract_type").notNull().default("labor_contract"),
+    dependentCount: integer("dependent_count").notNull().default(0),
+    baseSalaryVnd: integer("base_salary_vnd").notNull().default(0),
+    active: integer("active", { mode: "boolean" }).notNull().default(true),
+    createdAt: text("created_at").notNull().default(sql`(CURRENT_TIMESTAMP)`)
+  },
+  (t) => [uniqueIndex("pit_emp_ws_code_uq").on(t.workspaceId, t.code)]
+)
+
+export const pitPayrollEntries = sqliteTable(
+  "pit_payroll_entries",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    employeeId: text("employee_id")
+      .notNull()
+      .references(() => pitEmployees.id, { onDelete: "cascade" }),
+    periodYm: text("period_ym").notNull(),
+    grossIncomeVnd: integer("gross_income_vnd").notNull().default(0),
+    nonTaxableAllowanceVnd: integer("non_taxable_allowance_vnd").notNull().default(0),
+    socialInsuranceVnd: integer("social_insurance_vnd").notNull().default(0),
+    personalDeductionVnd: integer("personal_deduction_vnd").notNull().default(0),
+    dependentCount: integer("dependent_count").notNull().default(0),
+    dependentDeductionVnd: integer("dependent_deduction_vnd").notNull().default(0),
+    taxableIncomeVnd: integer("taxable_income_vnd").notNull().default(0),
+    pitWithheldVnd: integer("pit_withheld_vnd").notNull().default(0),
+    netPayVnd: integer("net_pay_vnd").notNull().default(0),
+    journalEntryId: text("journal_entry_id").references(() => journalEntries.id, { onDelete: "set null" }),
+    voucherNo: text("voucher_no"),
+    createdAt: text("created_at").notNull().default(sql`(CURRENT_TIMESTAMP)`)
+  },
+  (t) => [
+    index("pit_pay_ws_period_idx").on(t.workspaceId, t.periodYm),
+    index("pit_pay_emp_idx").on(t.employeeId, t.periodYm)
+  ]
+)
+
+export const inventoryItems = sqliteTable(
+  "inventory_items",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    sku: text("sku").notNull(),
+    name: text("name").notNull(),
+    unit: text("unit").notNull().default("Cái"),
+    accountCode: text("account_code").notNull().default("156"),
+    cogsAccountCode: text("cogs_account_code").notNull().default("632"),
+    costingMethod: text("costing_method").notNull().default("weighted_average"),
+    quantityOnHand: real("quantity_on_hand").notNull().default(0),
+    averageUnitCostVnd: integer("average_unit_cost_vnd").notNull().default(0),
+    totalValueVnd: integer("total_value_vnd").notNull().default(0),
+    reorderLevel: real("reorder_level").notNull().default(0),
+    createdAt: text("created_at").notNull().default(sql`(CURRENT_TIMESTAMP)`)
+  },
+  (t) => [uniqueIndex("inv_item_ws_sku_uq").on(t.workspaceId, t.sku)]
+)
+
+export const inventoryMovements = sqliteTable(
+  "inventory_movements",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    itemId: text("item_id")
+      .notNull()
+      .references(() => inventoryItems.id, { onDelete: "cascade" }),
+    movementType: text("movement_type").notNull(),
+    movementDate: text("movement_date").notNull(),
+    voucherNo: text("voucher_no").notNull(),
+    quantity: real("quantity").notNull().default(0),
+    unitCostVnd: integer("unit_cost_vnd").notNull().default(0),
+    totalCostVnd: integer("total_cost_vnd").notNull().default(0),
+    remainingQtyAfter: real("remaining_qty_after").notNull().default(0),
+    avgCostAfterVnd: integer("avg_cost_after_vnd").notNull().default(0),
+    counterAccount: text("counter_account"),
+    transactionId: text("transaction_id").references(() => transactions.id, { onDelete: "set null" }),
+    journalEntryId: text("journal_entry_id").references(() => journalEntries.id, { onDelete: "set null" }),
+    note: text("note"),
+    createdAt: text("created_at").notNull().default(sql`(CURRENT_TIMESTAMP)`)
+  },
+  (t) => [
+    index("inv_mv_ws_item_date_idx").on(t.workspaceId, t.itemId, t.movementDate),
+    index("inv_mv_item_idx").on(t.itemId)
+  ]
 )
 
 export const aiChatSessions = sqliteTable(

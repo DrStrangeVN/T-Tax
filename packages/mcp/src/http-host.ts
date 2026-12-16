@@ -1,10 +1,136 @@
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http"
 import { randomBytes, timingSafeEqual } from "node:crypto"
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync
+} from "node:fs"
+import { homedir, userInfo } from "node:os"
+import { dirname, join, resolve } from "node:path"
 import { createMcpHandler } from "@modelcontextprotocol/server"
 import { toNodeHandler } from "@modelcontextprotocol/node"
 import type { McpHostStatus } from "@t-tax/core"
 import type { TTaxService } from "@t-tax/db"
-import { createTTaxMcpServer, type TTaxMcpServerOptions } from "./server.js"
+import {
+  createTTaxMcpServer,
+  TTAX_MCP_TOOL_CATALOG,
+  TTAX_MCP_VERSION,
+  type TTaxMcpServerOptions
+} from "./server.js"
+
+/** Canonical EcosystemRegistry MCP port for T-Tax (aligned with TCoreKit / T-Hub) */
+export const DEFAULT_TTAX_MCP_PORT = 54847
+
+export function resolveDefaultMcpPort(): number {
+  const envVal = Number(process.env.TTAX_MCP_PORT)
+  if (Number.isInteger(envVal) && envVal >= 1024 && envVal <= 65535) return envVal
+  return DEFAULT_TTAX_MCP_PORT
+}
+
+export function resolveCanonicalHomeDir(): string {
+  try {
+    const info = userInfo()
+    if (info.homedir && info.homedir.trim()) return info.homedir.trim()
+  } catch {
+    // Fallback to os.homedir()
+  }
+  return homedir()
+}
+
+export function resolveTHubMcpTokensPath(env: NodeJS.ProcessEnv = process.env): string | null {
+  const explicit = env.THUB_MCP_TOKENS_PATH?.trim()
+  if (explicit) return resolve(explicit)
+  if (
+    env.TTAX_USER_DATA_DIR?.trim() ||
+    env.TTAX_DATA_DIR?.trim() ||
+    env.VITEST ||
+    env.NODE_ENV === "test" ||
+    env.PLAYWRIGHT_TEST ||
+    env.TTAX_DISABLE_KEYCHAIN === "1"
+  ) {
+    return null
+  }
+  return join(resolveCanonicalHomeDir(), "Library", "Application Support", "T-Hub", "mcp-tokens.json")
+}
+
+/**
+ * Atomically upserts an app's active MCP bearer token into T-Hub's `mcp-tokens.json` with `0600` permissions.
+ * Skips mutating the real user file during isolated test modes unless `THUB_MCP_TOKENS_PATH` or `tokensPath` is explicitly provided.
+ */
+export function syncTHubMcpToken(
+  token: string,
+  opts: { appId?: string; tokensPath?: string; skipRealFile?: boolean; env?: NodeJS.ProcessEnv } = {}
+): string | null {
+  const cleanToken = token?.trim()
+  if (!cleanToken) return null
+  const env = opts.env ?? process.env
+  const explicitEnv = env.THUB_MCP_TOKENS_PATH?.trim()
+  const target = opts.tokensPath
+    ? resolve(opts.tokensPath)
+    : explicitEnv
+      ? resolve(explicitEnv)
+      : opts.skipRealFile
+        ? null
+        : resolveTHubMcpTokensPath(env)
+  if (!target) return null
+
+  const appId = opts.appId?.trim() || "t-tax"
+  const dir = dirname(target)
+  mkdirSync(dir, { recursive: true })
+
+  let map: Record<string, string> = {}
+  try {
+    const raw = readFileSync(target, "utf8")
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "string") map[k] = v
+      }
+    }
+  } catch {
+    map = {}
+  }
+
+  map[appId] = cleanToken
+  const sorted: Record<string, string> = {}
+  for (const k of Object.keys(map).sort()) sorted[k] = map[k]!
+  const payload = `${JSON.stringify(sorted, null, 2)}\n`
+
+  const tmpPath = join(dir, `.mcp-tokens.${process.pid}.${randomBytes(6).toString("hex")}.tmp`)
+  let fd: number | null = null
+  try {
+    fd = openSync(tmpPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
+    fchmodSync(fd, 0o600)
+    writeFileSync(fd, payload, "utf8")
+    closeSync(fd)
+    fd = null
+    chmodSync(tmpPath, 0o600)
+    renameSync(tmpPath, target)
+    chmodSync(target, 0o600)
+    return target
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // ignore
+    }
+    throw err
+  }
+}
 
 function safeBearerMatch(expected: string, provided: string): boolean {
   const a = Buffer.from(expected, "utf8")
@@ -36,7 +162,12 @@ export function createTTaxWebMcpHandler(service: TTaxService, opts: WebMcpHandle
   const mcpHandler = createMcpHandler(() => createTTaxMcpServer(service, opts))
 
   const fetch = async (request: Request): Promise<Response> => {
-    if (!request.headers.get("host")) return new Response(JSON.stringify({ error: "Missing host header" }), { status: 403, headers: { "Content-Type": "application/json" } })
+    if (!request.headers.get("host")) {
+      return new Response(JSON.stringify({ error: "Missing host header" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" }
+      })
+    }
     // DNS rebinding protection on localhost bindings
     if (!opts.allowRemoteHost) {
       const hostHeader = request.headers.get("host")
@@ -50,7 +181,16 @@ export function createTTaxWebMcpHandler(service: TTaxService, opts: WebMcpHandle
       if (origin) {
         try {
           const originUrl = new URL(origin)
-          if (!["http:", "https:"].includes(originUrl.protocol) || originUrl.username || originUrl.password || originUrl.pathname !== "/" || originUrl.search || originUrl.hash) throw new Error("Invalid origin")
+          if (
+            !["http:", "https:"].includes(originUrl.protocol) ||
+            originUrl.username ||
+            originUrl.password ||
+            originUrl.pathname !== "/" ||
+            originUrl.search ||
+            originUrl.hash
+          ) {
+            throw new Error("Invalid origin")
+          }
           const originHost = originUrl.hostname.toLowerCase()
           if (originHost !== "127.0.0.1" && originHost !== "localhost" && originHost !== "[::1]") {
             return new Response(JSON.stringify({ error: "Forbidden origin" }), {
@@ -91,29 +231,52 @@ export function createTTaxWebMcpHandler(service: TTaxService, opts: WebMcpHandle
 
 /**
  * Toggleable local Streamable HTTP MCP host embedded in Electron Desktop main process.
+ * Default port 54847 (TCoreKit EcosystemRegistry), overrideable via TTAX_MCP_PORT.
  */
 export class TTaxLocalMcpHttpHost {
   private httpServer: HttpServer | null = null
   private host = "127.0.0.1"
-  private port = 3939
+  private port: number
   private bearerToken: string
   private requestCount = 0
   private recentLogs: McpHostStatus["recentLogs"] = []
   private defaultWorkspaceId?: string
+  private readonly syncToTHub: boolean
 
   constructor(
     private readonly service: TTaxService,
-    initialToken?: string
+    initialToken?: string,
+    initialPort?: number,
+    opts?: { syncToTHub?: boolean }
   ) {
     this.bearerToken = initialToken || `ttax_${randomBytes(18).toString("hex")}`
+    this.port = initialPort ?? resolveDefaultMcpPort()
+    this.syncToTHub = opts?.syncToTHub !== false
+  }
+
+  private maybeSyncTHubToken(forceIfExplicitEnv = true): void {
+    const hasExplicitEnv = Boolean(process.env.THUB_MCP_TOKENS_PATH?.trim())
+    if (!this.syncToTHub && !(forceIfExplicitEnv && hasExplicitEnv)) return
+    try {
+      syncTHubMcpToken(this.bearerToken, { appId: "t-tax" })
+    } catch {
+      // Best-effort sync; never block MCP host startup or rotation
+    }
   }
 
   setDefaultWorkspaceId(wsId?: string) {
     this.defaultWorkspaceId = wsId
   }
 
+  getDefaultWorkspaceId(): string | undefined {
+    return this.defaultWorkspaceId
+  }
+
   rotateToken(): string {
     this.bearerToken = `ttax_${randomBytes(18).toString("hex")}`
+    if (this.httpServer?.listening || process.env.THUB_MCP_TOKENS_PATH?.trim()) {
+      this.maybeSyncTHubToken()
+    }
     return this.bearerToken
   }
 
@@ -137,7 +300,8 @@ export class TTaxLocalMcpHttpHost {
     this.port = port
 
     const webHandler = createTTaxWebMcpHandler(this.service, {
-      defaultWorkspaceId: this.defaultWorkspaceId,
+      // Dynamic getter: always reads live active workspace ID on every MCP request
+      defaultWorkspaceId: () => this.defaultWorkspaceId,
       bearerToken: () => this.bearerToken,
       onAuditLog: (entry) => {
         this.requestCount += 1
@@ -154,8 +318,25 @@ export class TTaxLocalMcpHttpHost {
       const srv = createHttpServer((req, res) => {
         const pathname = new URL(req.url || "/", `http://${this.host}:${this.port}`).pathname
         if (pathname === "/health") {
+          // Enforce anti-DNS-rebinding Host validation on /health too
+          const hostHeader = typeof req.headers.host === "string" ? req.headers.host : null
+          if (!isAllowedLocalHost(hostHeader)) {
+            res.writeHead(403, { "Content-Type": "application/json" })
+            res.end(JSON.stringify({ error: "Forbidden host header" }))
+            return
+          }
           res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(JSON.stringify({ ok: true, service: "t-tax-mcp", running: true }))
+          res.end(
+            JSON.stringify({
+              ok: true,
+              server: "t-tax-mcp",
+              service: "t-tax-mcp",
+              version: TTAX_MCP_VERSION,
+              port: this.port,
+              tools: TTAX_MCP_TOOL_CATALOG.length,
+              running: true
+            })
+          )
           return
         }
         if (pathname !== "/mcp") {
@@ -170,6 +351,9 @@ export class TTaxLocalMcpHttpHost {
         this.httpServer = srv
         const address = srv.address()
         if (address && typeof address !== "string") this.port = address.port
+        if (port !== 0 || process.env.THUB_MCP_TOKENS_PATH?.trim()) {
+          this.maybeSyncTHubToken()
+        }
         resolve()
       })
     })

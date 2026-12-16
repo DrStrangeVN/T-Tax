@@ -37,6 +37,7 @@ const CORE_VAS_ACCOUNTS: AccountDefinition[] = [
   { code: "3335", parentCode: "333", name: "Thuế thu nhập cá nhân", nature: "credit" },
   { code: "334", name: "Phải trả người lao động", nature: "credit" },
   { code: "338", name: "Phải trả, phải nộp khác", nature: "dual" },
+  { code: "3383", parentCode: "338", name: "Bảo hiểm xã hội, BHYT, BHTN", nature: "credit" },
   { code: "411", name: "Vốn đầu tư của chủ sở hữu", nature: "credit" },
   { code: "421", name: "Lợi nhuận sau thuế chưa phân phối", nature: "dual" },
   { code: "511", name: "Doanh thu bán hàng và cung cấp dịch vụ", nature: "credit" },
@@ -146,12 +147,13 @@ export const DEFAULT_VN_LEGAL_RULES: LegalRule[] = [
     title: "Chuẩn Hóa đơn điện tử NĐ 70/2025 & TT 32/2025",
     documentRef: "70/2025/NĐ-CP & 32/2025/TT-BTC",
     effectiveFrom: "2025-06-01",
-    expiresAt: "2027-03-01",
+    expiresAt: "2027-06-30",
     replacedBy: null,
     payload: {
       cashRegisterThresholdVnd: 1_000_000_000,
       supportsBuyerCitizenId: true,
-      supportsBudgetUnitCode: true
+      supportsBudgetUnitCode: true,
+      scoEndpoints: ["/sco-query/invoices/purchase", "/sco-query/invoices/sold"]
     }
   },
   {
@@ -159,7 +161,7 @@ export const DEFAULT_VN_LEGAL_RULES: LegalRule[] = [
     title: "Chế độ kế toán doanh nghiệp TT 99/2025/TT-BTC",
     documentRef: "99/2025/TT-BTC",
     effectiveFrom: "2026-01-01",
-    expiresAt: "2027-05-24",
+    expiresAt: "2027-12-31",
     replacedBy: null,
     payload: {
       replaces: "200/2014/TT-BTC"
@@ -170,7 +172,7 @@ export const DEFAULT_VN_LEGAL_RULES: LegalRule[] = [
     title: "Ngưỡng chứng từ thanh toán không dùng tiền mặt",
     documentRef: "Điều 26 NĐ 181/2025/NĐ-CP; Điều 15 TT 219/2013/TT-BTC (trước 01/07/2025)",
     effectiveFrom: "2025-07-01",
-    expiresAt: "2027-01-31",
+    expiresAt: "2027-06-30",
     replacedBy: null,
     payload: {
       thresholdVnd: 5_000_000,
@@ -184,13 +186,45 @@ export const DEFAULT_VN_LEGAL_RULES: LegalRule[] = [
   {
     ruleKey: "hkd_vat_exempt_threshold",
     title: "Ngưỡng doanh thu không chịu thuế GTGT/TNCN hộ kinh doanh",
-    documentRef: "Luật 48/2024 -> Luật 149/2025 -> NĐ 141/2026 (TTL 60 ngày)",
+    documentRef: "Luật 48/2024/QH15 -> Luật 149/2025/QH15 (miễn GTGT & TNCN ≤ 500tr; TNCN tính trên phần vượt 500tr)",
     effectiveFrom: "2026-01-01",
-    expiresAt: "2027-01-24",
+    expiresAt: "2027-06-30",
     replacedBy: null,
     payload: {
       annualRevenueThresholdVnd: 500_000_000,
-      note: "Ngưỡng HKD thay đổi thường xuyên; kiểm tra cập nhật định kỳ mỗi 60 ngày."
+      vatOnFullRevenueWhenExceeding: true,
+      pitExcessOnlyAboveThreshold: true,
+      note: "Doanh thu năm ≤ 500 triệu: miễn 0 đ cả GTGT và TNCN. Vượt 500 triệu: GTGT tính trên toàn bộ doanh thu, TNCN chỉ tính trên phần doanh thu vượt 500 triệu."
+    }
+  },
+  {
+    ruleKey: "cit_sme_tiers_law_67_2025",
+    title: "Thuế suất ưu đãi TNDN cho Doanh nghiệp nhỏ & siêu nhỏ (Luật 67/2025/QH15)",
+    documentRef: "Luật Thuế TNDN số 67/2025/QH15",
+    effectiveFrom: "2025-10-01",
+    expiresAt: "2027-12-31",
+    replacedBy: null,
+    payload: {
+      microMaxRevenueVnd: 3_000_000_000,
+      microRatePct: 15,
+      smallMaxRevenueVnd: 50_000_000_000,
+      smallRatePct: 17,
+      standardRatePct: 20,
+      note: "DN siêu nhỏ DT ≤ 3 tỷ: 15%; DN nhỏ 3 tỷ < DT ≤ 50 tỷ: 17%; trên 50 tỷ: 20%."
+    }
+  },
+  {
+    ruleKey: "pit_deductions_2026",
+    title: "Mức giảm trừ gia cảnh & Biểu thuế TNCN 5 bậc từ kỳ tính thuế 2026",
+    documentRef: "NQ 110/2025/UBTVQH15 & Luật Thuế TNCN 109/2025/QH15",
+    effectiveFrom: "2026-01-01",
+    expiresAt: "2027-12-31",
+    replacedBy: null,
+    payload: {
+      personalDeductionMonthlyVnd: 15_500_000,
+      dependentDeductionMonthlyVnd: 6_200_000,
+      nonContractWithholdingRatePct: 10,
+      nonContractThresholdVnd: 2_000_000
     }
   }
 ]

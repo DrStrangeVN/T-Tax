@@ -161,6 +161,27 @@ export function CitDeclarationTab({ workspace, range, onToast }: CitDeclarationT
         </div>
       </div>
 
+      {/* Law 67/2025/QH15 SME Rate Tier Banner */}
+      {report?.smeRateMismatchWarning && report.suggestedSmeCitRatePct && (
+        <div className="rounded-[12px] border border-[var(--amber)]/40 bg-[var(--amber-s)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0 text-[12px]">
+          <div className="flex items-center gap-2 text-[var(--text)]">
+            <AlertTriangle size={15} className="text-[var(--amber)] shrink-0" />
+            <span>{report.smeRateMismatchWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const suggested = report.suggestedSmeCitRatePct!
+              setCitRatePct(suggested)
+              void handleSaveParams(suggested)
+            }}
+            className="gb shrink-0"
+          >
+            Áp dụng thuế suất {report.suggestedSmeCitRatePct}%
+          </button>
+        </div>
+      )}
+
       {/* Decree 91/2022 80% Provisional Compliance Banner */}
       {report && (
         <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] px-4 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">

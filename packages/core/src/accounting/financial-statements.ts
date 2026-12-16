@@ -621,6 +621,14 @@ export function computeFinancialStatements(params: {
   }
 }
 
+export interface VatTxLineInput {
+  preTaxAmount?: number | null
+  vatRate?: string | null
+  vatRateCode?: string | null
+  vatAmount?: number | null
+  amount?: number | null
+}
+
 export interface VatTxInput {
   direction: string
   preTaxAmount: number
@@ -634,9 +642,13 @@ export interface VatTxInput {
   invoiceNumber?: string | null
   merchant?: string | null
   name?: string | null
+  itemsJson?: string | null
+  items?: VatTxLineInput[] | null
 }
 
-function normalizeVatBucket(code: string | null | undefined): "0%" | "5%" | "8%" | "10%" | "KCT" | "KKKNT" | "KHAC" {
+type VatBucket = "0%" | "5%" | "8%" | "10%" | "KCT" | "KKKNT" | "KHAC"
+
+function normalizeVatBucket(code: string | null | undefined): VatBucket {
   const raw = (code ?? "").trim().toUpperCase()
   if (!raw) return "KHAC"
   if (raw === "0" || raw === "0%") return "0%"
@@ -646,6 +658,95 @@ function normalizeVatBucket(code: string | null | undefined): "0%" | "5%" | "8%"
   if (raw.includes("KCT") || raw.includes("KHONG CHIU")) return "KCT"
   if (raw.includes("KKKNT") || raw.includes("KHONG KE KHAI")) return "KKKNT"
   return "KHAC"
+}
+
+function vatBucketFraction(bucket: VatBucket): number {
+  if (bucket === "5%") return 0.05
+  if (bucket === "8%") return 0.08
+  if (bucket === "10%") return 0.1
+  return 0
+}
+
+function parseVatTxLines(tx: VatTxInput): VatTxLineInput[] {
+  if (Array.isArray(tx.items) && tx.items.length > 0) return tx.items
+  if (typeof tx.itemsJson === "string" && tx.itemsJson.trim().startsWith("[")) {
+    try {
+      const parsed = JSON.parse(tx.itemsJson) as unknown
+      if (Array.isArray(parsed)) {
+        return parsed.filter((x): x is VatTxLineInput => Boolean(x && typeof x === "object"))
+      }
+    } catch {
+      return []
+    }
+  }
+  return []
+}
+
+function resolveTxVatBuckets(
+  tx: VatTxInput,
+  fx: number,
+  headerPreTax: number,
+  headerVat: number
+): Array<{ bucket: VatBucket; preTax: number; vat: number }> {
+  const rawHeaderCode = (tx.vatRateCode ?? "").trim().toLowerCase()
+  const lines = parseVatTxLines(tx)
+
+  if (lines.length > 0) {
+    const lineBuckets: Array<{ bucket: VatBucket; preTax: number; vat: number }> = []
+    const distinct = new Set<VatBucket>()
+
+    for (const ln of lines) {
+      const rawRate = ln.vatRate ?? ln.vatRateCode
+      const bucket = normalizeVatBucket(rawRate)
+      if (rawRate !== undefined && rawRate !== null && String(rawRate).trim() !== "") {
+        distinct.add(bucket)
+      }
+      const rawPre = Number(ln.preTaxAmount ?? 0)
+      const linePre = Number.isFinite(rawPre) ? Math.round(rawPre * fx) : 0
+      let lineVat: number
+      if (ln.vatAmount !== undefined && ln.vatAmount !== null && Number.isFinite(Number(ln.vatAmount))) {
+        lineVat = Math.round(Number(ln.vatAmount) * fx)
+      } else if (ln.amount !== undefined && ln.amount !== null && Number.isFinite(Number(ln.amount))) {
+        lineVat = Math.max(0, Math.round((Number(ln.amount) - rawPre) * fx))
+      } else {
+        lineVat = Math.round(linePre * vatBucketFraction(bucket))
+      }
+      lineBuckets.push({ bucket, preTax: linePre, vat: lineVat })
+    }
+
+    const shouldSplit = rawHeaderCode === "mixed" || distinct.size > 1
+    if (shouldSplit) {
+      const grouped = new Map<VatBucket, { preTax: number; vat: number }>()
+      let sumPre = 0
+      let sumVat = 0
+      for (const item of lineBuckets) {
+        sumPre += item.preTax
+        sumVat += item.vat
+        const prev = grouped.get(item.bucket) ?? { preTax: 0, vat: 0 }
+        prev.preTax += item.preTax
+        prev.vat += item.vat
+        grouped.set(item.bucket, prev)
+      }
+      if (grouped.size > 0 && (sumPre > 0 || sumVat > 0 || (headerPreTax === 0 && headerVat === 0))) {
+        const entries = [...grouped.entries()].map(([bucket, vals]) => ({ bucket, preTax: vals.preTax, vat: vals.vat }))
+        // Reconcile minor FX/rounding drift (<= max(10, lines.length * 2) VND) into the largest bucket so totals stay exact
+        const tolerance = Math.max(10, lines.length * 2)
+        const preDiff = headerPreTax - sumPre
+        const vatDiff = headerVat - sumVat
+        if (entries.length > 0 && (preDiff !== 0 || vatDiff !== 0)) {
+          let largestIdx = 0
+          for (let i = 1; i < entries.length; i++) {
+            if (entries[i]!.preTax > entries[largestIdx]!.preTax) largestIdx = i
+          }
+          if (Math.abs(preDiff) <= tolerance) entries[largestIdx]!.preTax += preDiff
+          if (Math.abs(vatDiff) <= tolerance) entries[largestIdx]!.vat += vatDiff
+        }
+        return entries
+      }
+    }
+  }
+
+  return [{ bucket: normalizeVatBucket(tx.vatRateCode), preTax: headerPreTax, vat: headerVat }]
 }
 
 function isCashMethod(method: string | null | undefined): boolean {
@@ -738,58 +839,66 @@ export function computeVatDeclaration01(params: {
     const preTax = Math.round(Number(tx.preTaxAmount || 0) * fx)
     const vat = Math.round(Number(tx.vatAmount || 0) * fx)
     const totalVnd = Math.round(Number(tx.convertedTotalVnd ?? tx.totalAmount ?? preTax + vat))
-    const bucket = normalizeVatBucket(tx.vatRateCode)
+    const allocations = resolveTxVatBuckets(tx, fx, preTax, vat)
 
-    const stat = rateMap.get(bucket) ?? { inputPreTax: 0, inputVat: 0, outputPreTax: 0, outputVat: 0 }
     if (tx.direction === "output") {
       outputCount += 1
-      stat.outputPreTax += preTax
-      stat.outputVat += vat
-      if (bucket === "KCT") {
-        ct26 += preTax
-      } else if (bucket === "KKKNT") {
-        ct32a += preTax
-      } else if (bucket === "0%") {
-        ct29 += preTax
-      } else if (bucket === "5%") {
-        ct30 += preTax
-        ct31 += vat
-      } else if (bucket === "8%") {
-        // Under HTKK 01/GTGT + Appendix 43/101/142/204, 8% reduced sales roll into [32]/[33]
-        const vatSaved2 = Math.round(preTax * 0.02)
-        sales8Pre += preTax
-        sales8Vat += vat
-        sales8InvoiceCount += 1
-        sales8VatSaved += vatSaved2
-        sales8AppendixItems.push({
-          issuedAt: tx.issuedAt ?? "",
-          invoiceNumber: tx.invoiceNumber ?? "",
-          merchant: tx.merchant || tx.name || "",
-          preTaxVnd: preTax,
-          vat8Vnd: vat,
-          vatSaved2Vnd: vatSaved2
-        })
-        ct32 += preTax
-        ct33 += vat
-      } else {
-        sales10OnlyPre += preTax
-        sales10OnlyVat += vat
-        ct32 += preTax
-        ct33 += vat
+      for (const alloc of allocations) {
+        const { bucket, preTax: bPreTax, vat: bVat } = alloc
+        const stat = rateMap.get(bucket) ?? { inputPreTax: 0, inputVat: 0, outputPreTax: 0, outputVat: 0 }
+        stat.outputPreTax += bPreTax
+        stat.outputVat += bVat
+        rateMap.set(bucket, stat)
+
+        if (bucket === "KCT") {
+          ct26 += bPreTax
+        } else if (bucket === "KKKNT") {
+          ct32a += bPreTax
+        } else if (bucket === "0%") {
+          ct29 += bPreTax
+        } else if (bucket === "5%") {
+          ct30 += bPreTax
+          ct31 += bVat
+        } else if (bucket === "8%") {
+          // Under HTKK 01/GTGT + Appendix 43/101/142/204, 8% reduced sales roll into [32]/[33]
+          const vatSaved2 = Math.round(bPreTax * 0.02)
+          sales8Pre += bPreTax
+          sales8Vat += bVat
+          sales8InvoiceCount += 1
+          sales8VatSaved += vatSaved2
+          sales8AppendixItems.push({
+            issuedAt: tx.issuedAt ?? "",
+            invoiceNumber: tx.invoiceNumber ?? "",
+            merchant: tx.merchant || tx.name || "",
+            preTaxVnd: bPreTax,
+            vat8Vnd: bVat,
+            vatSaved2Vnd: vatSaved2
+          })
+          ct32 += bPreTax
+          ct33 += bVat
+        } else {
+          sales10OnlyPre += bPreTax
+          sales10OnlyVat += bVat
+          ct32 += bPreTax
+          ct33 += bVat
+        }
       }
     } else {
       inputCount += 1
-      stat.inputPreTax += preTax
-      stat.inputVat += vat
       ct23 += preTax
       ct24 += vat
+      for (const alloc of allocations) {
+        const stat = rateMap.get(alloc.bucket) ?? { inputPreTax: 0, inputVat: 0, outputPreTax: 0, outputVat: 0 }
+        stat.inputPreTax += alloc.preTax
+        stat.inputVat += alloc.vat
+        rateMap.set(alloc.bucket, stat)
+      }
       const threshold = resolveNonCashThresholdVnd(tx.issuedAt ?? "", params.nonCashThresholdOverrideVnd)
       if (vat > 0 && totalVnd >= threshold && isCashMethod(tx.paymentMethod)) {
         nonCashWarningVnd += vat
         nonCashWarningCount += 1
       }
     }
-    rateMap.set(bucket, stat)
   }
 
   const nonDeductibleInputVatVnd = autoExcludeNonCash ? Math.min(ct24, nonCashWarningVnd) : 0

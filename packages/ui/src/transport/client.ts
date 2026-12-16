@@ -10,6 +10,8 @@ import type {
   CashflowAnalytics,
   CitDeclaration03Report,
   CopilotAttachmentInput,
+  CrmInvoiceImportResult,
+  CrmInvoicePayload,
   DocumentAnalysisOutcome,
   ExternalMcpServerConfig,
   FinancialStatementsReport,
@@ -19,6 +21,9 @@ import type {
   GdtReconciliationReport,
   HkdDeclaration01CnkdReport,
   HkdTaxSectorCode,
+  InventoryItemDTO,
+  InventoryMovementDTO,
+  InventoryStockCardReport,
   LLMProviderConfig,
   LLMProviderType,
   LineItemDTO,
@@ -28,6 +33,9 @@ import type {
   OutgoingInvoiceTemplateData,
   ParsedEInvoice,
   PeriodClosingResult,
+  PitDeclaration05Report,
+  PitEmployeeDTO,
+  PitPayrollEntryDTO,
   SmartRuleDTO,
   TaxAuditReport,
   TransactionDirection,
@@ -429,6 +437,86 @@ export interface TTaxTransport {
     workspaceId: string,
     periodYm: string
   ) => Promise<{ postedCount: number; totalAmountVnd: number; voucherNo?: string }>
+  reverseDepreciationPeriod?: (
+    workspaceId: string,
+    periodYm: string
+  ) => Promise<{ reversedCount: number; reversedAmountVnd: number; periodYm: string }>
+  disposeFixedAsset?: (
+    workspaceId: string,
+    assetId: string,
+    input: { disposalDate: string; proceedsVnd?: number; paymentAccount?: string; note?: string }
+  ) => Promise<{
+    asset: FixedAssetDTO
+    voucherNo: string
+    entryId: string
+    netBookValueVnd: number
+    proceedsVnd: number
+    gainLossVnd: number
+  }>
+  // PIT (05/KK-TNCN & 05/QTT-TNCN)
+  listPitEmployees?: (workspaceId: string) => Promise<PitEmployeeDTO[]>
+  upsertPitEmployee?: (workspaceId: string, input: Record<string, unknown>) => Promise<PitEmployeeDTO>
+  deletePitEmployee?: (workspaceId: string, id: string) => Promise<boolean>
+  listPitPayrollEntries?: (
+    workspaceId: string,
+    opts?: { periodYm?: string; year?: number; quarter?: number }
+  ) => Promise<PitPayrollEntryDTO[]>
+  postPitPayrollEntry?: (workspaceId: string, input: Record<string, unknown>) => Promise<PitPayrollEntryDTO>
+  deletePitPayrollEntry?: (workspaceId: string, id: string) => Promise<boolean>
+  getPitDeclaration05?: (
+    workspaceId: string,
+    opts?: {
+      formCode?: "05/KK-TNCN" | "05/QTT-TNCN"
+      taxPeriodType?: "monthly" | "quarterly" | "annual"
+      year?: number
+      periodNumber?: number
+      periodYm?: string
+    }
+  ) => Promise<PitDeclaration05Report>
+  exportHtkk05TncnXml?: (
+    workspaceId: string,
+    opts?: {
+      formCode?: "05/KK-TNCN" | "05/QTT-TNCN"
+      taxPeriodType?: "monthly" | "quarterly" | "annual"
+      year?: number
+      periodNumber?: number
+      periodYm?: string
+    }
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
+  // Inventory / Stock Card (TK 152/156 + 632)
+  listInventoryItems?: (workspaceId: string) => Promise<InventoryItemDTO[]>
+  upsertInventoryItem?: (workspaceId: string, input: Record<string, unknown>) => Promise<InventoryItemDTO>
+  deleteInventoryItem?: (workspaceId: string, id: string) => Promise<boolean>
+  recordInventoryMovement?: (
+    workspaceId: string,
+    input: Record<string, unknown>
+  ) => Promise<{ movement: InventoryMovementDTO; item: InventoryItemDTO }>
+  getInventoryStockCard?: (
+    workspaceId: string,
+    itemId: string,
+    opts?: { dateFrom?: string; dateTo?: string }
+  ) => Promise<InventoryStockCardReport>
+  // T-CRM <-> T-Tax Bridge
+  receiveCrmInvoice?: (
+    workspaceId: string,
+    payload: CrmInvoicePayload
+  ) => Promise<{
+    crmInvoiceId: string
+    transactionId: string
+    invoiceNumber?: string | null
+    totalAmount: number
+    status: "imported" | "duplicate"
+  }>
+  importCrmInvoices?: (
+    workspaceId: string,
+    opts?: {
+      invoices?: CrmInvoicePayload[]
+      crmBaseUrl?: string
+      bearerToken?: string
+      dateFrom?: string
+      dateTo?: string
+    }
+  ) => Promise<CrmInvoiceImportResult>
   listAiSessions: (workspaceId: string) => Promise<AiCopilotSession[]>
   listAiMessages: (sessionId: string) => Promise<AiCopilotMessage[]>
   deleteAiSession: (workspaceId: string, sessionId: string) => Promise<boolean>
@@ -746,6 +834,24 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     createFixedAsset: (wsId, inp) => post("/rpc", { method: "createFixedAsset", args: [wsId, inp] }),
     deleteFixedAsset: (wsId, id) => post("/rpc", { method: "deleteFixedAsset", args: [wsId, id] }),
     runMonthlyDepreciation: (wsId, ym) => post("/rpc", { method: "runMonthlyDepreciation", args: [wsId, ym] }),
+    reverseDepreciationPeriod: (wsId, ym) => post("/rpc", { method: "reverseDepreciationPeriod", args: [wsId, ym] }),
+    disposeFixedAsset: (wsId, aid, inp) => post("/rpc", { method: "disposeFixedAsset", args: [wsId, aid, inp] }),
+    listPitEmployees: (wsId) => post("/rpc", { method: "listPitEmployees", args: [wsId] }),
+    upsertPitEmployee: (wsId, inp) => post("/rpc", { method: "upsertPitEmployee", args: [wsId, inp] }),
+    deletePitEmployee: (wsId, id) => post("/rpc", { method: "deletePitEmployee", args: [wsId, id] }),
+    listPitPayrollEntries: (wsId, opts) => post("/rpc", { method: "listPitPayrollEntries", args: [wsId, opts] }),
+    postPitPayrollEntry: (wsId, inp) => post("/rpc", { method: "postPitPayrollEntry", args: [wsId, inp] }),
+    deletePitPayrollEntry: (wsId, id) => post("/rpc", { method: "deletePitPayrollEntry", args: [wsId, id] }),
+    getPitDeclaration05: (wsId, opts) => post("/rpc", { method: "getPitDeclaration05", args: [wsId, opts] }),
+    exportHtkk05TncnXml: (wsId, opts) =>
+      downloadFile("/export-custom", { type: "pit05_xml", workspaceId: wsId, filters: opts }, "05_TNCN_HTKK.xml"),
+    listInventoryItems: (wsId) => post("/rpc", { method: "listInventoryItems", args: [wsId] }),
+    upsertInventoryItem: (wsId, inp) => post("/rpc", { method: "upsertInventoryItem", args: [wsId, inp] }),
+    deleteInventoryItem: (wsId, id) => post("/rpc", { method: "deleteInventoryItem", args: [wsId, id] }),
+    recordInventoryMovement: (wsId, inp) => post("/rpc", { method: "recordInventoryMovement", args: [wsId, inp] }),
+    getInventoryStockCard: (wsId, itemId, opts) => post("/rpc", { method: "getInventoryStockCard", args: [wsId, itemId, opts] }),
+    receiveCrmInvoice: (wsId, payload) => post("/rpc", { method: "receiveCrmInvoice", args: [wsId, payload] }),
+    importCrmInvoices: (wsId, opts) => post("/rpc", { method: "importCrmInvoices", args: [wsId, opts] }),
     listAiSessions: (wsId) => post("/rpc", { method: "listAiSessions", args: [wsId] }),
     listAiMessages: (sid) => post("/rpc", { method: "listAiMessages", args: [sid] }),
     deleteAiSession: (wsId, sid) => post("/rpc", { method: "deleteAiSession", args: [wsId, sid] }),

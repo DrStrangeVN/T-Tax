@@ -13,7 +13,9 @@ export type HkdTaxSectorCode = "pp" | "dv" | "sx" | "khac"
 
 export interface UiPreferences {
   isLight: boolean
+  themeMode?: ThemeMode
   glassIntensity: GlassIntensity
+  glassTransparencyPct?: number
   sidebarMode: SidebarMode
   activeWorkspaceId?: string
   visibleCols?: string[]
@@ -205,7 +207,9 @@ export interface XmlSignatureDetail {
   cryptographicValid: boolean
   invoiceDataCovered: boolean
   referenceUris: string[]
-  trustChainVerified: false
+  trustChainVerified: boolean
+  trustedCaSubject?: string
+  timeValid?: boolean
   signerCn?: string
   signerTaxCode?: string
   signerIssuer?: string
@@ -473,6 +477,10 @@ export interface FixedAssetDTO {
   department?: string | null
   status: "active" | "fully_depreciated" | "disposed"
   lastDepreciatedPeriod?: string | null
+  depreciatedPeriods?: string[]
+  disposalDate?: string | null
+  disposalProceedsVnd?: number | null
+  disposalVoucherNo?: string | null
   sourceTransactionId?: string | null
   createdAt: string
 }
@@ -713,6 +721,9 @@ export interface CitDeclaration03Report {
   periodToDmy: string
   periodLabel: string
   citRatePct: number
+  suggestedSmeCitRatePct?: 15 | 17 | 20
+  suggestedSmeTierLabel?: string
+  smeRateMismatchWarning?: string | null
   // Official 03/TNDN boxes (TT 80/2021/TT-BTC)
   a1AccountingProfitBeforeTaxVnd: number
   b1TotalUpwardAdjustmentsVnd: number
@@ -756,6 +767,8 @@ export interface HkdSectorBreakdownRow {
   label: string
   accountCode: string
   revenueVnd: number
+  pitExemptDeductionVnd?: number
+  pitTaxableRevenueVnd?: number
   vatRatePct: number
   pitRatePct: number
   vatTaxVnd: number
@@ -780,12 +793,16 @@ export interface HkdDeclaration01CnkdReport {
   totalPitTaxVnd: number // [32] TNCN
   totalTaxPayableVnd: number // GTGT + TNCN
   ytdRevenueVnd: number
+  ytdPriorRevenueVnd?: number
+  periodPitExemptDeductionVnd?: number
+  periodPitTaxableRevenueVnd?: number
   annualExemptThresholdVnd: number // 500M VND (2026 threshold in DEFAULT_VN_LEGAL_RULES)
   belowExemptThreshold: boolean
   exemptProgressPct: number
   cashRegisterThresholdVnd: number // 1B VND (NĐ 70/2025)
   cashRegisterRequired: boolean
   cashRegisterProgressPct: number
+  statutoryNote?: string
   // Phụ lục 01-2/BK-HĐKD (Chi phí hoạt động SXKD trong kỳ)
   expenseBreakdown: {
     materialsVnd: number
@@ -853,4 +870,178 @@ export interface BankRowIntent {
   kind: "bank_fee" | "interest" | "cash_transfer" | "tax_payment" | "payroll" | "other"
   label: string
   suggestedCounterAccount?: string
+}
+
+// ============================================================================
+// PIT (05/KK-TNCN & 05/QTT-TNCN), Inventory (TK 152/156 + 632), T-CRM Bridge
+// ============================================================================
+
+export type PitContractType = "labor_contract" | "non_contract" | "non_resident"
+
+export interface PitEmployeeDTO {
+  id: string
+  workspaceId: string
+  code: string
+  fullName: string
+  taxCode?: string | null
+  citizenId?: string | null
+  contractType: PitContractType
+  dependentCount: number
+  baseSalaryVnd: number
+  active: boolean
+  createdAt: string
+}
+
+export interface PitPayrollEntryDTO {
+  id: string
+  workspaceId: string
+  employeeId: string
+  employeeCode: string
+  employeeName: string
+  employeeTaxCode?: string | null
+  employeeCitizenId?: string | null
+  contractType: PitContractType
+  periodYm: string
+  grossIncomeVnd: number
+  nonTaxableAllowanceVnd: number
+  socialInsuranceVnd: number
+  personalDeductionVnd: number
+  dependentCount: number
+  dependentDeductionVnd: number
+  taxableIncomeVnd: number
+  pitWithheldVnd: number
+  netPayVnd: number
+  journalEntryId?: string | null
+  voucherNo?: string | null
+  createdAt: string
+}
+
+export interface PitDeclaration05Report {
+  workspaceName: string
+  workspaceTaxCode: string
+  formCode: "05/KK-TNCN" | "05/QTT-TNCN"
+  lawRegime: "2026_NQ110_5BRACKET" | "PRE2026_NQ954_7BRACKET"
+  periodLabel: string
+  taxPeriodType: "monthly" | "quarterly" | "annual"
+  year: number
+  periodNumber: number
+  periodFromDmy: string
+  periodToDmy: string
+  personalDeductionMonthlyVnd: number
+  dependentDeductionMonthlyVnd: number
+  totalEmployees: number
+  progressiveEmployees: number
+  nonContractEmployees: number
+  nonResidentEmployees: number
+  totalGrossIncomeVnd: number
+  totalNonTaxableAllowanceVnd: number
+  totalAssessableIncomeVnd?: number
+  totalInsuranceVnd: number
+  totalPersonalDeductionVnd: number
+  totalDependentDeductionVnd: number
+  totalTaxableIncomeVnd: number
+  progressivePitVnd: number
+  flat10PitVnd: number
+  nonResident20PitVnd: number
+  totalPitWithheldVnd: number
+  entries: PitPayrollEntryDTO[]
+}
+
+export type InventoryCostingMethod = "weighted_average" | "fifo"
+
+export interface InventoryItemDTO {
+  id: string
+  workspaceId: string
+  sku: string
+  name: string
+  unit: string
+  accountCode: string
+  cogsAccountCode: string
+  costingMethod: InventoryCostingMethod
+  quantityOnHand: number
+  averageUnitCostVnd: number
+  totalValueVnd: number
+  reorderLevel: number
+  createdAt: string
+}
+
+export interface InventoryMovementDTO {
+  id: string
+  workspaceId: string
+  itemId: string
+  itemSku?: string
+  itemName?: string
+  movementType: "in" | "out" | "adjustment"
+  movementDate: string
+  voucherNo: string
+  quantity: number
+  unitCostVnd: number
+  totalCostVnd: number
+  remainingQtyAfter: number
+  avgCostAfterVnd: number
+  counterAccount?: string | null
+  transactionId?: string | null
+  journalEntryId?: string | null
+  note?: string | null
+  createdAt: string
+}
+
+export interface InventoryStockCardReport {
+  item: InventoryItemDTO
+  dateFrom?: string
+  dateTo?: string
+  openingQty: number
+  openingValueVnd: number
+  totalInQty: number
+  totalInValueVnd: number
+  totalOutQty: number
+  totalOutValueVnd: number
+  closingQty: number
+  closingValueVnd: number
+  movements: InventoryMovementDTO[]
+}
+
+export interface CrmInvoiceLinePayload {
+  name: string
+  sku?: string
+  unit?: string
+  quantity?: number
+  unitPrice?: number
+  preTaxAmount?: number
+  vatRate?: string | number
+  vatAmount?: number
+  amount?: number
+}
+
+export interface CrmInvoicePayload {
+  crmInvoiceId: string
+  crmOrderCode?: string
+  customerName: string
+  customerTaxCode?: string
+  customerAddress?: string
+  invoiceSymbol?: string
+  invoiceNumber?: string
+  issuedAt?: string
+  currencyCode?: string
+  paymentMethod?: string
+  paymentStatus?: PaymentStatus
+  preTaxAmount?: number
+  vatAmount?: number
+  totalAmount?: number
+  vatRateCode?: string
+  note?: string
+  lines?: CrmInvoiceLinePayload[]
+}
+
+export interface CrmInvoiceImportResult {
+  imported: number
+  skippedDuplicates: number
+  errors: Array<{ crmInvoiceId: string; error: string }>
+  transactions: Array<{
+    crmInvoiceId: string
+    transactionId: string
+    invoiceNumber?: string | null
+    totalAmount: number
+    status: "imported" | "duplicate"
+  }>
 }

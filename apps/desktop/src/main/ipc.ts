@@ -650,14 +650,15 @@ export function registerIpcHandlers(params: {
       case "gdtDownloadAndIngest": {
         const p = args[0] as { workspaceId: string; token: string; invoices: GdtInvoiceSummary[] }
         let imported = 0
-        for (const inv of p.invoices.slice(0, 40)) {
+        for (const inv of p.invoices.slice(0, 500)) {
           try {
             const zipBuf = await downloadGdtInvoiceXmlZip({
               token: p.token,
               nbmst: inv.nbmst,
               khhdon: inv.khhdon,
               shdon: inv.shdon,
-              khmshdon: inv.khmshdon
+              khmshdon: inv.khmshdon,
+              sourceEndpoint: inv.sourceEndpoint
             })
             const ing = await service.ingestFiles(
               p.workspaceId,
@@ -791,6 +792,69 @@ export function registerIpcHandlers(params: {
         params.onCountsChanged()
         return res
       }
+      case "reverseDepreciationPeriod": {
+        const res = service.reverseDepreciationPeriod(args[0] as string, args[1] as string)
+        params.onCountsChanged()
+        return res
+      }
+      case "disposeFixedAsset": {
+        const res = service.disposeFixedAsset(args[0] as string, args[1] as string, args[2] as never)
+        params.onCountsChanged()
+        return res
+      }
+      case "listPitEmployees":
+        return service.listPitEmployees(args[0] as string)
+      case "upsertPitEmployee":
+        return service.upsertPitEmployee(args[0] as string, args[1] as never)
+      case "deletePitEmployee":
+        return service.deletePitEmployee(args[0] as string, args[1] as string)
+      case "listPitPayrollEntries":
+        return service.listPitPayrollEntries(args[0] as string, args[1] as never)
+      case "postPitPayrollEntry": {
+        const res = service.postPitPayrollEntry(args[0] as string, args[1] as never)
+        params.onCountsChanged()
+        return res
+      }
+      case "deletePitPayrollEntry": {
+        const res = service.deletePitPayrollEntry(args[0] as string, args[1] as string)
+        params.onCountsChanged()
+        return res
+      }
+      case "getPitDeclaration05":
+        return service.getPitDeclaration05(args[0] as string, args[1] as never)
+      case "exportHtkk05TncnXml": {
+        const res = service.exportHtkk05TncnXml(args[0] as string, args[1] as never)
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(res.filename)),
+          filters: [{ name: "HTKK XML", extensions: ["xml"] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, res.buffer)
+        return { savedPath: saveRes.filePath }
+      }
+      case "listInventoryItems":
+        return service.listInventoryItems(args[0] as string)
+      case "upsertInventoryItem":
+        return service.upsertInventoryItem(args[0] as string, args[1] as never)
+      case "deleteInventoryItem":
+        return service.deleteInventoryItem(args[0] as string, args[1] as string)
+      case "recordInventoryMovement": {
+        const res = service.recordInventoryMovement(args[0] as string, args[1] as never)
+        params.onCountsChanged()
+        return res
+      }
+      case "getInventoryStockCard":
+        return service.getInventoryStockCard(args[0] as string, args[1] as string, args[2] as never)
+      case "receiveCrmInvoice": {
+        const res = await service.receiveCrmInvoice(args[0] as string, args[1] as never)
+        params.onCountsChanged()
+        return res
+      }
+      case "importCrmInvoices": {
+        const res = await service.importCrmInvoices(args[0] as string, args[1] as never)
+        params.onCountsChanged()
+        return res
+      }
       case "listAiSessions":
         return service.listAiSessions(args[0] as string)
       case "listAiMessages":
@@ -831,14 +895,38 @@ export function registerIpcHandlers(params: {
         }
       case "getMcpHostStatus":
         return mcpHost.getStatus()
-      case "startMcpHost":
-        return mcpHost.start(args[0] as number | undefined)
-      case "stopMcpHost":
-        return mcpHost.stop()
+      case "startMcpHost": {
+        const st = await mcpHost.start(args[0] as number | undefined)
+        const ws = service.ensureWorkspace()
+        const prev = service.getAppData<Record<string, unknown>>(ws.id, "mcp_host")
+        service.saveAppData(ws.id, "mcp_host", {
+          ...prev,
+          bearerToken: secrets.encrypt(st.bearerToken),
+          port: st.port,
+          autoStart: true
+        })
+        return st
+      }
+      case "stopMcpHost": {
+        const st = await mcpHost.stop()
+        const ws = service.ensureWorkspace()
+        const prev = service.getAppData<Record<string, unknown>>(ws.id, "mcp_host")
+        service.saveAppData(ws.id, "mcp_host", {
+          ...prev,
+          bearerToken: secrets.encrypt(st.bearerToken),
+          port: st.port,
+          autoStart: false
+        })
+        return st
+      }
       case "rotateMcpToken": {
         const token = mcpHost.rotateToken()
         const ws = service.ensureWorkspace()
-        service.saveAppData(ws.id, "mcp_host", { bearerToken: secrets.encrypt(token) })
+        const prev = service.getAppData<Record<string, unknown>>(ws.id, "mcp_host")
+        service.saveAppData(ws.id, "mcp_host", {
+          ...prev,
+          bearerToken: secrets.encrypt(token)
+        })
         return mcpHost.getStatus()
       }
       case "invokeBuiltInMcpTool":

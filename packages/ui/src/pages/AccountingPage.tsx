@@ -36,8 +36,21 @@ import { formatDateVi, formatMoney } from "../utils/format.js"
 import { ArApAgingTab, FixedAssetsTab } from "./AccountingAdvancedTabs.js"
 import { FinancialStatementsTab } from "./FinancialStatementsTab.js"
 import { CitDeclarationTab } from "./CitDeclarationTab.js"
+import { PitDeclarationTab } from "./PitDeclarationTab.js"
+import { InventoryStockTab } from "./InventoryStockTab.js"
 
-export type AccountingTabId = "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "bank" | "aging" | "assets"
+export type AccountingTabId =
+  | "journal"
+  | "trial_balance"
+  | "statements"
+  | "vat"
+  | "cit"
+  | "hkd"
+  | "pit"
+  | "inventory"
+  | "bank"
+  | "aging"
+  | "assets"
 
 interface AccountingProps {
   workspace: WorkspaceDTO
@@ -847,6 +860,8 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
               { id: "vat", label: "Tờ khai 01/GTGT" },
               { id: "cit", label: "Quyết toán 03/TNDN" },
               { id: "hkd", label: "01/CNKD & HKD" },
+              { id: "pit", label: "Thuế TNCN 05" },
+              { id: "inventory", label: "Kho 152/156" },
               { id: "bank", label: "Đối chiếu Sao kê" },
               { id: "aging", label: "Công nợ AR/AP" },
               { id: "assets", label: "TSCĐ & CCDC" }
@@ -1476,9 +1491,10 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
                   </div>
                   <div className="text-[11px] text-[var(--muted)] tnum">
                     Doanh thu lũy kế năm {hkdReport.year}: <strong className="text-[var(--text)]">{formatMoney(hkdReport.ytdRevenueVnd)}</strong> ·{" "}
-                    {hkdReport.belowExemptThreshold
-                      ? "Đang dưới ngưỡng miễn thuế năm (vẫn lưu sổ S1/S2 để theo dõi khi vượt ngưỡng)."
-                      : "Đã vượt ngưỡng miễn thuế — bắt buộc kê khai & nộp thuế theo mẫu 01/CNKD."}
+                    {hkdReport.statutoryNote ||
+                      (hkdReport.belowExemptThreshold
+                        ? "Miễn thuế GTGT & TNCN (= 0 đ) theo Luật 149/2025/QH15."
+                        : "Vượt ngưỡng 500 triệu: GTGT tính trên toàn bộ DT, TNCN chỉ tính trên phần vượt 500 triệu.")}
                   </div>
                 </div>
 
@@ -2066,6 +2082,28 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
 
         {tab === "assets" && (
           <FixedAssetsTab
+            workspace={workspace}
+            onChanged={() => {
+              loadAll()
+              onRefreshCounts?.()
+            }}
+            onToast={onToast}
+          />
+        )}
+
+        {tab === "pit" && (
+          <PitDeclarationTab
+            workspace={workspace}
+            onChanged={() => {
+              loadAll()
+              onRefreshCounts?.()
+            }}
+            onToast={onToast}
+          />
+        )}
+
+        {tab === "inventory" && (
+          <InventoryStockTab
             workspace={workspace}
             onChanged={() => {
               loadAll()

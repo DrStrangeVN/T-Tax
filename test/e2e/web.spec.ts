@@ -188,6 +188,17 @@ test("Web: protected API, token session, exports, responsive accounting pages an
       await expect.poll(ratio).toBeGreaterThanOrEqual(4.5)
       contrast.push({ theme, ratio: await ratio() })
     }
+    const ensureTheme = async (target: "dark" | "light") => {
+      const isLightNow = await page.locator("body").evaluate((el) => el.classList.contains("light"))
+      if ((target === "light") !== isLightNow) {
+        await page.locator('[title="Đổi Sáng / Tối"]').click()
+      }
+      if (target === "light") {
+        await expect(page.locator("body")).toHaveClass(/light/)
+      } else {
+        await expect(page.locator("body")).not.toHaveClass(/light/)
+      }
+    }
     if (shotDir) mkdirSync(shotDir, { recursive: true })
     for (const viewport of [{ width: 1280, height: 800 }, { width: 1440, height: 900 }]) {
       await page.setViewportSize(viewport)
@@ -197,6 +208,7 @@ test("Web: protected API, token session, exports, responsive accounting pages an
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true)
       }
       await page.locator('[data-nav="dashboard"]').click()
+      await ensureTheme("dark")
       await checkNavContrast(`dark-${viewport.width}`)
       if (shotDir) await page.screenshot({ path: join(shotDir, `web-dark-${viewport.width}.png`) })
       await page.locator('[title="Đổi Sáng / Tối"]').click()
@@ -204,15 +216,18 @@ test("Web: protected API, token session, exports, responsive accounting pages an
       await checkNavContrast(`light-${viewport.width}`)
       if (shotDir) await page.screenshot({ path: join(shotDir, `web-light-${viewport.width}.png`) })
       await page.locator('[title="Đổi Sáng / Tối"]').click()
+      await expect(page.locator("body")).not.toHaveClass(/light/)
     }
     await page.locator('[data-nav="settings"]').click()
     await page.getByRole("button", { name: "Liquid Glass", exact: true }).click()
     await page.getByRole("button", { name: "Trong", exact: true }).click()
     await expect(page.locator("body")).toHaveClass(/glass-clear/)
     await page.locator('[data-nav="dashboard"]').click()
+    await ensureTheme("dark")
     await checkNavContrast("clear-dark")
     if (shotDir) await page.screenshot({ path: join(shotDir, "web-clear-dark.png") })
     await page.locator('[title="Đổi Sáng / Tối"]').click()
+    await expect(page.locator("body")).toHaveClass(/light/)
     await checkNavContrast("clear-light")
     if (shotDir) {
       await page.screenshot({ path: join(shotDir, "web-clear-light.png") })

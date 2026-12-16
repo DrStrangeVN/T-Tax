@@ -66,10 +66,12 @@ describe("Ledger upgrade lock invariants", () => {
     expect(() => service.addBankMatch(other.id, stmt.id, foreign.id)).toThrow(/workspace/)
   })
 
-  it("does not depreciate the same or an earlier month twice and uses regime-valid accounts", () => {
+  it("does not depreciate the same or an earlier month twice, supports skipped-month backfill, and uses regime-valid accounts", () => {
     service.createFixedAsset(ws.id, { name: "Máy", assetType: "tscd", purchaseDate: "2026-01-01", originalCostVnd: 36_000_000, usefulLifeMonths: 36 })
     expect(service.runMonthlyDepreciation(ws.id, "2026-03").postedCount).toBe(1)
     expect(service.runMonthlyDepreciation(ws.id, "2026-03").postedCount).toBe(0)
+    // Backfilling skipped prior month 2026-02 works once, then refuses duplicate run for 2026-02
+    expect(service.runMonthlyDepreciation(ws.id, "2026-02").postedCount).toBe(1)
     expect(service.runMonthlyDepreciation(ws.id, "2026-02").postedCount).toBe(0)
     expect(() => service.runMonthlyDepreciation(ws.id, "2026-13")).toThrow()
   })

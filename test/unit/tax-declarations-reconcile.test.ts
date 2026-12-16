@@ -146,7 +146,7 @@ describe("T-Tax 0.3.0: 03/TNDN CIT, 01/CNKD HKD, GDT 3-Way Reconcile, Smart Bank
 
       // MCP v0.3.0 tool invocation
       expect(TTAX_MCP_VERSION).toBe("0.3.0")
-      expect(TTAX_MCP_TOOL_CATALOG.length).toBe(20)
+      expect(TTAX_MCP_TOOL_CATALOG.length).toBe(26)
       const mcpCit = await invokeBuiltInMcpTool(svc, ws.id, "ttax_get_cit_declaration_03", {
         date_from: "2026-01-01",
         date_to: "2026-12-31",
@@ -234,8 +234,10 @@ describe("T-Tax 0.3.0: 03/TNDN CIT, 01/CNKD HKD, GDT 3-Way Reconcile, Smart Bank
 
       expect(hkd.totalRevenueVnd).toBe(1_200_000_000)
       expect(hkd.totalVatTaxVnd).toBe(36_000_000)
-      expect(hkd.totalPitTaxVnd).toBe(18_000_000)
-      expect(hkd.totalTaxPayableVnd).toBe(54_000_000)
+      // Luật 149/2025/QH15: PIT is computed ONLY on excess above 500M (700M × 1.5% = 10,500,000)
+      expect(hkd.periodPitTaxableRevenueVnd).toBe(700_000_000)
+      expect(hkd.totalPitTaxVnd).toBe(10_500_000)
+      expect(hkd.totalTaxPayableVnd).toBe(46_500_000)
       expect(hkd.belowExemptThreshold).toBe(false)
       expect(hkd.cashRegisterRequired).toBe(true)
       expect(hkd.cashRegisterInvoiceCount).toBe(1)
@@ -247,7 +249,7 @@ describe("T-Tax 0.3.0: 03/TNDN CIT, 01/CNKD HKD, GDT 3-Way Reconcile, Smart Bank
       expect(xml).toContain("<maTKhai>473</maTKhai>")
       expect(xml).toContain("<ct30_DoanhThu>1200000000</ct30_DoanhThu>")
       expect(xml).toContain("<ct32_TongThueGTGT>36000000</ct32_TongThueGTGT>")
-      expect(xml).toContain("<ct32_TongThueTNCN>18000000</ct32_TongThueTNCN>")
+      expect(xml).toContain("<ct32_TongThueTNCN>10500000</ct32_TongThueTNCN>")
       expect(xml).toContain("<PLuc_01_2_BK_HDKD>")
 
       // 3-sheet HKD Excel workbook includes 01/CNKD sheet
@@ -256,7 +258,7 @@ describe("T-Tax 0.3.0: 03/TNDN CIT, 01/CNKD HKD, GDT 3-Way Reconcile, Smart Bank
       await wb.xlsx.load(excelOut.buffer as never)
       expect(wb.worksheets.map((s) => s.name)).toEqual(["S1-HKD Doanh thu", "S2-HKD Chi phi", "01-CNKD To khai HKD"])
 
-      // Multi-sector pure computation check
+      // Multi-sector pure computation check: below 500M threshold -> BOTH VAT & PIT MUST be 0 (Luật 149/2025/QH15)
       const multi = computeHkdDeclaration01Cnkd({
         workspaceName: "Hộ đa ngành",
         workspaceTaxCode: "8399999999",
@@ -270,10 +272,13 @@ describe("T-Tax 0.3.0: 03/TNDN CIT, 01/CNKD HKD, GDT 3-Way Reconcile, Smart Bank
         ytdRevenueVnd: 150_000_000,
         annualExemptThresholdVnd: 500_000_000
       })
-      expect(multi.totalVatTaxVnd).toBe(1_000_000 + 2_500_000)
-      expect(multi.totalPitTaxVnd).toBe(500_000 + 1_000_000)
       expect(multi.belowExemptThreshold).toBe(true)
-      expect(renderHtkk01CnkdXml(multi)).toContain("<ct28_DoanhThu>100000000</ct28_DoanhThu>")
+      expect(multi.totalVatTaxVnd).toBe(0)
+      expect(multi.totalPitTaxVnd).toBe(0)
+      const multiXml = renderHtkk01CnkdXml(multi)
+      expect(multiXml).toContain("<ct28_DoanhThu>100000000</ct28_DoanhThu>")
+      expect(multiXml).toContain("<ct32_TongThueGTGT>0</ct32_TongThueGTGT>")
+      expect(multiXml).toContain("<ct32_TongThueTNCN>0</ct32_TongThueTNCN>")
 
       const mcpHkd = await invokeBuiltInMcpTool(svc, ws.id, "ttax_get_hkd_declaration_01_cnkd", {
         date_from: "2026-07-01",
@@ -282,7 +287,7 @@ describe("T-Tax 0.3.0: 03/TNDN CIT, 01/CNKD HKD, GDT 3-Way Reconcile, Smart Bank
         response_format: "json"
       })
       expect(mcpHkd.isError).toBe(false)
-      expect((mcpHkd.structuredContent as { totalTaxPayableVnd: number }).totalTaxPayableVnd).toBe(54_000_000)
+      expect((mcpHkd.structuredContent as { totalTaxPayableVnd: number }).totalTaxPayableVnd).toBe(46_500_000)
     } finally {
       conn.close()
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })

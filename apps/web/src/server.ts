@@ -1,13 +1,14 @@
 import { Hono } from "hono"
 import { serve } from "@hono/node-server"
 import { serveStatic } from "@hono/node-server/serve-static"
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { existsSync, mkdirSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   authenticateGdtSession,
+  CrossFormatSecretCodec,
   discoverLocalOllamaModels,
   discoverMuse2Api,
   downloadGdtInvoiceXmlZip,
@@ -41,67 +42,240 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const DATA_DIR = process.env.TTAX_USER_DATA_DIR || process.env.TTAX_DATA_DIR || join(process.cwd(), "data")
 const PORT = Number(process.env.PORT || 7331)
 
+export const WEB_SESSION_TTL_MS = 12 * 60 * 60 * 1000
+export const MAX_WEB_SESSIONS = 256
+export const AUTH_RATE_LIMIT_WINDOW_MS = 60_000
+export const AUTH_RATE_LIMIT_MAX = 10
+const MAX_AUTH_RATE_BUCKETS = 2048
+
+export function isLoopbackBindHost(host: string): boolean {
+  const norm = host.trim().toLowerCase()
+  return norm === "127.0.0.1" || norm === "localhost" || norm === "::1" || norm === "[::1]"
+}
+
+export function resolveWebBindConfig(env: NodeJS.ProcessEnv = process.env): {
+  host: string
+  port: number
+  tokenRequired: boolean
+  token: string
+} {
+  const host = (env.TTAX_WEB_HOST || env.HOST || "127.0.0.1").trim() || "127.0.0.1"
+  const port = Number(env.PORT || 7331)
+  const token = (env.TTAX_WEB_TOKEN || "").trim()
+  const loopback = isLoopbackBindHost(host)
+  if (!loopback && !token) {
+    throw new Error(
+      `Refusing to bind T-Tax Web on non-loopback host "${host}" without TTAX_WEB_TOKEN. Set TTAX_WEB_TOKEN or bind to 127.0.0.1.`
+    )
+  }
+  return { host, port, tokenRequired: Boolean(token) || !loopback, token }
+}
+
+const bindConfig = resolveWebBindConfig(process.env)
+const HOST = bindConfig.host
+
 mkdirSync(DATA_DIR, { recursive: true })
 const conn = openTTaxDatabase(join(DATA_DIR, "ttax.db"))
 const vault = new VaultStorage(join(DATA_DIR, "vault"))
 const service = new TTaxService(conn.db, conn.sqlite, vault)
-service.ensureWorkspace()
+let activeWorkspaceId = service.ensureWorkspace().id
 
-function getEncryptionKey(): Buffer {
-  const secretFile = join(DATA_DIR, ".ttax_secret")
-  let raw = process.env.TTAX_SECRET
-  if (!raw) {
-    if (existsSync(secretFile)) {
-      raw = readFileSync(secretFile, "utf8").trim()
-    } else {
-      raw = randomBytes(32).toString("hex")
-      writeFileSync(secretFile, raw, { mode: 0o600 })
-    }
-  }
-  return scryptSync(raw, "t-tax-web-secret", 32)
-}
+const secretCodec = new CrossFormatSecretCodec({
+  dataDir: DATA_DIR,
+  envSecret: process.env.TTAX_SECRET,
+  defaultFormat: "v1",
+  onWarning: (msg) => console.warn(`[T-Tax Web Secret] ${msg}`)
+})
 
-const KEY = getEncryptionKey()
 function encryptStr(plain: string): string {
-  if (!plain) return ""
-  const iv = randomBytes(12)
-  const c = createCipheriv("aes-256-gcm", KEY, iv)
-  const enc = Buffer.concat([c.update(plain, "utf8"), c.final()])
-  return `v1:${iv.toString("base64")}:${c.getAuthTag().toString("base64")}:${enc.toString("base64")}`
+  return secretCodec.encrypt(plain, "v1")
 }
 function decryptStr(stored: string): string {
-  if (!stored || !stored.startsWith("v1:")) return stored
-  const [, ivB64, tagB64, dataB64] = stored.split(":")
-  if (!ivB64 || !tagB64 || !dataB64) return ""
-  const d = createDecipheriv("aes-256-gcm", KEY, Buffer.from(ivB64, "base64"))
-  d.setAuthTag(Buffer.from(tagB64, "base64"))
-  return Buffer.concat([d.update(Buffer.from(dataB64, "base64")), d.final()]).toString("utf8")
+  return secretCodec.decrypt(stored)
+}
+
+export class HttpPayloadError extends Error {
+  constructor(
+    public readonly status: 400 | 413,
+    message: string
+  ) {
+    super(message)
+  }
+}
+
+export async function readJsonBodyWithLimit<T>(request: Request, maxBytes: number): Promise<T> {
+  const contentLenHeader = request.headers.get("content-length")
+  if (contentLenHeader !== null) {
+    const declared = Number(contentLenHeader)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new HttpPayloadError(413, `Payload exceeds maximum allowed size (${maxBytes} bytes).`)
+    }
+  }
+
+  let rawText: string
+  if (request.body) {
+    const reader = request.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) {
+          total += value.byteLength
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {})
+            throw new HttpPayloadError(413, `Payload exceeds maximum allowed size (${maxBytes} bytes).`)
+          }
+          chunks.push(value)
+        }
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    rawText = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString("utf8")
+  } else {
+    rawText = await request.text()
+    if (Buffer.byteLength(rawText, "utf8") > maxBytes) {
+      throw new HttpPayloadError(413, `Payload exceeds maximum allowed size (${maxBytes} bytes).`)
+    }
+  }
+
+  if (!rawText.trim()) {
+    throw new HttpPayloadError(400, "Empty JSON request body.")
+  }
+  try {
+    const parsed = JSON.parse(rawText) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new HttpPayloadError(400, "JSON body must be an object.")
+    }
+    return parsed as T
+  } catch (err) {
+    if (err instanceof HttpPayloadError) throw err
+    throw new HttpPayloadError(400, "Invalid JSON request body.")
+  }
+}
+
+function getMaxRpcBodyBytes(): number {
+  const envVal = Number(process.env.TTAX_MAX_RPC_BODY_BYTES)
+  return Number.isFinite(envVal) && envVal >= 1024 ? Math.floor(envVal) : 25 * 1024 * 1024
+}
+
+function getMaxBackupBodyBytes(): number {
+  const envVal = Number(process.env.TTAX_MAX_BACKUP_BODY_BYTES)
+  return Number.isFinite(envVal) && envVal >= 1024 ? Math.floor(envVal) : 100 * 1024 * 1024
 }
 
 const app = new Hono()
 const webSessions = new Map<string, number>()
-const webToken = process.env.TTAX_WEB_TOKEN || ""
+const authRateBuckets = new Map<string, { count: number; resetAt: number }>()
+const webToken = bindConfig.token
+
+function pruneWebSessions(now = Date.now()): void {
+  for (const [id, expires] of webSessions) {
+    if (expires <= now) webSessions.delete(id)
+  }
+  while (webSessions.size >= MAX_WEB_SESSIONS) {
+    const oldest = webSessions.keys().next().value
+    if (!oldest) break
+    webSessions.delete(oldest)
+  }
+}
+
+function checkAuthRateLimit(clientKey: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
+  for (const [key, entry] of authRateBuckets) {
+    if (entry.resetAt <= now) authRateBuckets.delete(key)
+  }
+  if (authRateBuckets.size >= MAX_AUTH_RATE_BUCKETS && !authRateBuckets.has(clientKey)) {
+    const oldest = authRateBuckets.keys().next().value
+    if (oldest) authRateBuckets.delete(oldest)
+  }
+  const existing = authRateBuckets.get(clientKey)
+  if (!existing || existing.resetAt <= now) {
+    authRateBuckets.set(clientKey, { count: 1, resetAt: now + AUTH_RATE_LIMIT_WINDOW_MS })
+    return { allowed: true, retryAfterSec: 0 }
+  }
+  if (existing.count >= AUTH_RATE_LIMIT_MAX) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)) }
+  }
+  existing.count += 1
+  return { allowed: true, retryAfterSec: 0 }
+}
+
+function getClientRateKey(request: Request, remoteAddr?: string): string {
+  if (process.env.TTAX_TRUST_PROXY === "1") {
+    const fwd = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+    const realIp = request.headers.get("x-real-ip")?.trim()
+    if (fwd || realIp) return fwd || realIp || "proxy"
+  }
+  return remoteAddr?.trim() || "local"
+}
+
+function getRemoteAddressFromEnv(env: unknown): string | undefined {
+  const incoming = (env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming
+  return incoming?.socket?.remoteAddress
+}
+
+function isAllowedWebLocalHostHeader(hostHeader: string | null): boolean {
+  if (!hostHeader) return true // in-process app.request() unit tests may omit Host
+  return /^(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(hostHeader.trim())
+}
+
 function authorized(request: Request): boolean {
-  if (!webToken) return true
+  if (!bindConfig.tokenRequired) return true
+  if (!webToken) return false
   const supplied = request.headers.get("authorization")?.replace(/^Bearer /i, "") || ""
   const a = Buffer.from(webToken)
   const b = Buffer.from(supplied)
   if (a.length === b.length && timingSafeEqual(a, b)) return true
   const sid = request.headers.get("cookie")?.match(/(?:^|;\s*)ttax_session=([a-f0-9]+)/)?.[1]
-  const expiry = sid ? webSessions.get(sid) : undefined
-  return Boolean(expiry && expiry > Date.now())
+  if (!sid) return false
+  const expiry = webSessions.get(sid)
+  if (!expiry || expiry <= Date.now()) {
+    webSessions.delete(sid)
+    return false
+  }
+  // Touch LRU order on valid session activity
+  webSessions.delete(sid)
+  webSessions.set(sid, expiry)
+  return true
 }
-app.get("/api/auth", (c) => c.json({ required: Boolean(webToken), authenticated: authorized(c.req.raw) }))
+
+app.get("/api/auth", (c) => {
+  // Rate-limit credential probes on GET /api/auth too so Authorization brute-force cannot bypass POST /api/auth limits
+  if (c.req.header("Authorization")) {
+    const rl = checkAuthRateLimit(getClientRateKey(c.req.raw, getRemoteAddressFromEnv(c.env)))
+    if (!rl.allowed) {
+      c.header("Retry-After", String(rl.retryAfterSec))
+      return c.json({ error: "Quá nhiều lần xác thực; vui lòng thử lại sau." }, 429)
+    }
+  }
+  return c.json({ required: bindConfig.tokenRequired, authenticated: authorized(c.req.raw) })
+})
 app.post("/api/auth", (c) => {
+  const rl = checkAuthRateLimit(getClientRateKey(c.req.raw, getRemoteAddressFromEnv(c.env)))
+  if (!rl.allowed) {
+    c.header("Retry-After", String(rl.retryAfterSec))
+    return c.json({ error: "Quá nhiều lần xác thực; vui lòng thử lại sau." }, 429)
+  }
   if (!authorized(c.req.raw)) return c.json({ error: "Token truy cập không hợp lệ." }, 401)
-  for (const [id, expires] of webSessions) if (expires <= Date.now()) webSessions.delete(id)
+  pruneWebSessions()
   const sid = randomBytes(32).toString("hex")
-  webSessions.set(sid, Date.now() + 12 * 60 * 60 * 1000)
-  c.header("Set-Cookie", `ttax_session=${sid}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=43200${new URL(c.req.url).protocol === "https:" ? "; Secure" : ""}`)
+  webSessions.set(sid, Date.now() + WEB_SESSION_TTL_MS)
+  c.header(
+    "Set-Cookie",
+    `ttax_session=${sid}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=43200${new URL(c.req.url).protocol === "https:" ? "; Secure" : ""}`
+  )
   return c.json({ ok: true })
 })
 app.use("/api/*", async (c, next) => {
-  if (c.req.path === "/api/health") return next()
+  if (isLoopbackBindHost(HOST) && !bindConfig.tokenRequired) {
+    const hostHdr = c.req.header("Host") ?? null
+    if (!isAllowedWebLocalHostHeader(hostHdr)) {
+      return c.json({ error: "Forbidden host header" }, 403)
+    }
+  }
+  if (c.req.path === "/api/health" || c.req.path === "/api/auth") return next()
   if (!authorized(c.req.raw)) return c.json({ error: "Unauthorized — TTAX_WEB_TOKEN required" }, 401)
   const origin = c.req.header("Origin")
   if (origin && origin !== new URL(c.req.url).origin) return c.json({ error: "Forbidden origin" }, 403)
@@ -118,6 +292,7 @@ let webMcpRequestCount = 0
 const webMcpRecentLogs: Array<{ ts: string; method: string; tool?: string; ok: boolean; durationMs: number; error?: string }> = []
 const webMcpToken = process.env.TTAX_MCP_TOKEN || webToken
 const webMcpHandler = createTTaxWebMcpHandler(service, {
+  defaultWorkspaceId: () => activeWorkspaceId,
   bearerToken: webMcpToken || undefined,
   allowRemoteHost: process.env.TTAX_MCP_ALLOW_REMOTE === "1",
   onAuditLog: (entry) => {
@@ -133,12 +308,18 @@ app.get("/api/health", (c) => c.json({ ok: true, service: "t-tax-web" }))
 
 app.post("/api/rpc", async (c) => {
   try {
-    const body = (await c.req.json()) as { method: string; args?: unknown[] }
-    const args = body.args ?? []
+    const body = await readJsonBodyWithLimit<{ method: string; args?: unknown[] }>(c.req.raw, getMaxRpcBodyBytes())
+    if (typeof body.method !== "string" || !body.method.trim()) {
+      return c.text("Missing or invalid RPC method", 400)
+    }
+    const args = Array.isArray(body.args) ? body.args : []
     switch (body.method) {
-      case "setActiveWorkspace":
-        if (!service.listWorkspaces().some((ws) => ws.id === args[0])) return c.text("Workspace not found", 404)
-        return c.json({ ok: true })
+      case "setActiveWorkspace": {
+        const targetId = String(args[0] ?? "")
+        if (!service.listWorkspaces().some((ws) => ws.id === targetId)) return c.text("Workspace not found", 404)
+        activeWorkspaceId = targetId
+        return c.json({ ok: true, activeWorkspaceId })
+      }
       case "listWorkspaces":
         return c.json(service.listWorkspaces())
       case "createWorkspace":
@@ -424,10 +605,14 @@ app.post("/api/rpc", async (c) => {
       case "gdtDownloadAndIngest": {
         const p = args[0] as { workspaceId: string; token: string; invoices: GdtInvoiceSummary[] }
         let imported = 0
-        for (const inv of p.invoices.slice(0, 40)) {
-          const zipBuf = await downloadGdtInvoiceXmlZip({ token: p.token, nbmst: inv.nbmst, khhdon: inv.khhdon, shdon: inv.shdon, khmshdon: inv.khmshdon })
-          const res = await service.ingestFiles(p.workspaceId, [{ filename: `${inv.nbmst}_${inv.shdon}.zip`, mimetype: "application/zip", buffer: zipBuf }], "gdt")
-          imported += res.createdFiles.length
+        for (const inv of p.invoices.slice(0, 500)) {
+          try {
+            const zipBuf = await downloadGdtInvoiceXmlZip({ token: p.token, nbmst: inv.nbmst, khhdon: inv.khhdon, shdon: inv.shdon, khmshdon: inv.khmshdon, sourceEndpoint: inv.sourceEndpoint })
+            const res = await service.ingestFiles(p.workspaceId, [{ filename: `${inv.nbmst}_${inv.shdon}.zip`, mimetype: "application/zip", buffer: zipBuf }], "gdt")
+            imported += res.createdFiles.length
+          } catch {
+            // Skip individual failed download without aborting batch
+          }
         }
         return c.json({ imported })
       }
@@ -440,6 +625,7 @@ app.post("/api/rpc", async (c) => {
       case "exportHtkk03TndnXml":
       case "exportCitDeclaration03Excel":
       case "exportHtkk01CnkdXml":
+      case "exportHtkk05TncnXml":
       case "exportGdtReconciliationExcel":
       case "exportBankReconciliationExcel":
       case "exportFinancialStatementsExcel":
@@ -478,6 +664,38 @@ app.post("/api/rpc", async (c) => {
         return c.json(service.deleteFixedAsset(args[0] as string, args[1] as string))
       case "runMonthlyDepreciation":
         return c.json(service.runMonthlyDepreciation(args[0] as string, args[1] as string))
+      case "reverseDepreciationPeriod":
+        return c.json(service.reverseDepreciationPeriod(args[0] as string, args[1] as string))
+      case "disposeFixedAsset":
+        return c.json(service.disposeFixedAsset(args[0] as string, args[1] as string, args[2] as never))
+      case "listPitEmployees":
+        return c.json(service.listPitEmployees(args[0] as string))
+      case "upsertPitEmployee":
+        return c.json(service.upsertPitEmployee(args[0] as string, args[1] as never))
+      case "deletePitEmployee":
+        return c.json(service.deletePitEmployee(args[0] as string, args[1] as string))
+      case "listPitPayrollEntries":
+        return c.json(service.listPitPayrollEntries(args[0] as string, args[1] as never))
+      case "postPitPayrollEntry":
+        return c.json(service.postPitPayrollEntry(args[0] as string, args[1] as never))
+      case "deletePitPayrollEntry":
+        return c.json(service.deletePitPayrollEntry(args[0] as string, args[1] as string))
+      case "getPitDeclaration05":
+        return c.json(service.getPitDeclaration05(args[0] as string, args[1] as never))
+      case "listInventoryItems":
+        return c.json(service.listInventoryItems(args[0] as string))
+      case "upsertInventoryItem":
+        return c.json(service.upsertInventoryItem(args[0] as string, args[1] as never))
+      case "deleteInventoryItem":
+        return c.json(service.deleteInventoryItem(args[0] as string, args[1] as string))
+      case "recordInventoryMovement":
+        return c.json(service.recordInventoryMovement(args[0] as string, args[1] as never))
+      case "getInventoryStockCard":
+        return c.json(service.getInventoryStockCard(args[0] as string, args[1] as string, args[2] as never))
+      case "receiveCrmInvoice":
+        return c.json(await service.receiveCrmInvoice(args[0] as string, args[1] as never))
+      case "importCrmInvoices":
+        return c.json(await service.importCrmInvoices(args[0] as string, args[1] as never))
       case "listAiSessions":
         return c.json(service.listAiSessions(args[0] as string))
       case "listAiMessages":
@@ -565,6 +783,9 @@ app.post("/api/rpc", async (c) => {
         return c.text(`Unsupported RPC method: ${body.method}`, 400)
     }
   } catch (err) {
+    if (err instanceof HttpPayloadError) {
+      return c.text(err.message, err.status)
+    }
     return c.text(err instanceof Error ? err.message : String(err), 500)
   }
 })
@@ -591,100 +812,128 @@ app.get("/api/files/:workspaceId/:fileId/raw", async (c) => {
 })
 
 app.post("/api/export", async (c) => {
-  const { workspaceId, kind, filters } = (await c.req.json()) as { workspaceId: string; kind: never; filters?: never }
-  const res = await service.exportReport(workspaceId, kind, filters)
-  return new Response(new Uint8Array(res.buffer), {
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Content-Disposition": `attachment; filename="${res.filename}"`
-    }
-  })
+  try {
+    const { workspaceId, kind, filters } = await readJsonBodyWithLimit<{ workspaceId: string; kind: never; filters?: never }>(
+      c.req.raw,
+      getMaxRpcBodyBytes()
+    )
+    const res = await service.exportReport(workspaceId, kind, filters)
+    return new Response(new Uint8Array(res.buffer), {
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": `attachment; filename="${res.filename}"`
+      }
+    })
+  } catch (err) {
+    if (err instanceof HttpPayloadError) return c.text(err.message, err.status)
+    return c.text(err instanceof Error ? err.message : String(err), 500)
+  }
 })
 
 app.post("/api/export-custom", async (c) => {
-  const body = (await c.req.json()) as {
-    type:
-      | "ledger"
-      | "hkd"
-      | "batch_xml"
-      | "aging"
-      | "vat01_xml"
-      | "cit03_xml"
-      | "cit03_excel"
-      | "hkd01_xml"
-      | "gdt_reconcile_excel"
-      | "bank_reconcile_excel"
-      | "financial_statements"
-      | "general_journal"
-      | "cash_s07"
-      | "bank_s08"
-    workspaceId?: string
-    accountCode?: string
-    sectorCode?: never
-    filters?: never
-    items?: never
-    report?: never
-    asOfDate?: string
-    priorCarryForwardVnd?: number
-    autoExcludeNonCashFromCt25?: boolean
-    ct37AdjustDecreaseVnd?: number
-    ct38AdjustIncreaseVnd?: number
+  try {
+    const body = await readJsonBodyWithLimit<{
+      type:
+        | "ledger"
+        | "hkd"
+        | "batch_xml"
+        | "aging"
+        | "vat01_xml"
+        | "cit03_xml"
+        | "cit03_excel"
+        | "hkd01_xml"
+        | "pit05_xml"
+        | "gdt_reconcile_excel"
+        | "bank_reconcile_excel"
+        | "financial_statements"
+        | "general_journal"
+        | "cash_s07"
+        | "bank_s08"
+      workspaceId?: string
+      accountCode?: string
+      sectorCode?: never
+      filters?: never
+      items?: never
+      report?: never
+      asOfDate?: string
+      priorCarryForwardVnd?: number
+      autoExcludeNonCashFromCt25?: boolean
+      ct37AdjustDecreaseVnd?: number
+      ct38AdjustIncreaseVnd?: number
+    }>(c.req.raw, getMaxRpcBodyBytes())
+    const res =
+      body.type === "ledger"
+        ? await service.exportAccountLedgerExcel(body.workspaceId!, body.accountCode!, body.filters)
+        : body.type === "hkd"
+          ? await service.exportHkdBookExcel(body.workspaceId!, body.sectorCode!, body.filters)
+          : body.type === "aging"
+            ? await service.exportArApAgingExcel(body.workspaceId!, body.asOfDate)
+            : body.type === "vat01_xml"
+              ? service.exportHtkk01GtgtXml(body.workspaceId!, {
+                  ...(body.filters as Record<string, unknown> | undefined),
+                  priorCarryForwardVnd: body.priorCarryForwardVnd,
+                  autoExcludeNonCashFromCt25: body.autoExcludeNonCashFromCt25,
+                  ct37AdjustDecreaseVnd: body.ct37AdjustDecreaseVnd,
+                  ct38AdjustIncreaseVnd: body.ct38AdjustIncreaseVnd
+                })
+              : body.type === "cit03_xml"
+                ? service.exportHtkk03TndnXml(body.workspaceId!, body.filters)
+                : body.type === "cit03_excel"
+                  ? await service.exportCitDeclaration03Excel(body.workspaceId!, body.filters)
+                  : body.type === "hkd01_xml"
+                    ? service.exportHtkk01CnkdXml(body.workspaceId!, body.filters)
+                    : body.type === "pit05_xml"
+                      ? service.exportHtkk05TncnXml(body.workspaceId!, body.filters)
+                      : body.type === "gdt_reconcile_excel"
+                        ? await service.exportGdtReconciliationExcel(body.workspaceId!, body.report!)
+                        : body.type === "bank_reconcile_excel"
+                          ? await service.exportBankReconciliationExcel(body.workspaceId!)
+                          : body.type === "financial_statements"
+                            ? await service.exportFinancialStatementsExcel(body.workspaceId!, body.filters)
+                            : body.type === "general_journal"
+                              ? await service.exportGeneralJournalExcel(body.workspaceId!, body.filters)
+                              : body.type === "cash_s07" || body.type === "bank_s08"
+                                ? await service.exportCashBankBookExcel(body.workspaceId!, body.type, body.filters)
+                                : await service.exportBatchXmlExcel(body.items!)
+    return new Response(new Uint8Array(res.buffer), {
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": `attachment; filename="${res.filename}"`
+      }
+    })
+  } catch (err) {
+    if (err instanceof HttpPayloadError) return c.text(err.message, err.status)
+    return c.text(err instanceof Error ? err.message : String(err), 500)
   }
-  const res =
-    body.type === "ledger"
-      ? await service.exportAccountLedgerExcel(body.workspaceId!, body.accountCode!, body.filters)
-      : body.type === "hkd"
-        ? await service.exportHkdBookExcel(body.workspaceId!, body.sectorCode!, body.filters)
-        : body.type === "aging"
-          ? await service.exportArApAgingExcel(body.workspaceId!, body.asOfDate)
-          : body.type === "vat01_xml"
-            ? service.exportHtkk01GtgtXml(body.workspaceId!, {
-                ...(body.filters as Record<string, unknown> | undefined),
-                priorCarryForwardVnd: body.priorCarryForwardVnd,
-                autoExcludeNonCashFromCt25: body.autoExcludeNonCashFromCt25,
-                ct37AdjustDecreaseVnd: body.ct37AdjustDecreaseVnd,
-                ct38AdjustIncreaseVnd: body.ct38AdjustIncreaseVnd
-              })
-            : body.type === "cit03_xml"
-              ? service.exportHtkk03TndnXml(body.workspaceId!, body.filters)
-              : body.type === "cit03_excel"
-                ? await service.exportCitDeclaration03Excel(body.workspaceId!, body.filters)
-                : body.type === "hkd01_xml"
-                  ? service.exportHtkk01CnkdXml(body.workspaceId!, body.filters)
-                  : body.type === "gdt_reconcile_excel"
-                    ? await service.exportGdtReconciliationExcel(body.workspaceId!, body.report!)
-                    : body.type === "bank_reconcile_excel"
-                      ? await service.exportBankReconciliationExcel(body.workspaceId!)
-                      : body.type === "financial_statements"
-                        ? await service.exportFinancialStatementsExcel(body.workspaceId!, body.filters)
-                        : body.type === "general_journal"
-                          ? await service.exportGeneralJournalExcel(body.workspaceId!, body.filters)
-                          : body.type === "cash_s07" || body.type === "bank_s08"
-                            ? await service.exportCashBankBookExcel(body.workspaceId!, body.type, body.filters)
-                            : await service.exportBatchXmlExcel(body.items!)
-  return new Response(new Uint8Array(res.buffer), {
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Content-Disposition": `attachment; filename="${res.filename}"`
-    }
-  })
 })
 
 app.post("/api/backup/export", async (c) => {
-  const { workspaceId } = (await c.req.json()) as { workspaceId: string }
-  const buf = await service.exportBackup(workspaceId)
-  return new Response(new Uint8Array(buf), {
-    headers: {
-      "Content-Type": "application/zip",
-      "Content-Disposition": `attachment; filename="t_tax_backup.zip"`
-    }
-  })
+  try {
+    const { workspaceId } = await readJsonBodyWithLimit<{ workspaceId: string }>(c.req.raw, getMaxRpcBodyBytes())
+    const buf = await service.exportBackup(workspaceId)
+    return new Response(new Uint8Array(buf), {
+      headers: {
+        "Content-Type": "application/zip",
+        "Content-Disposition": `attachment; filename="t_tax_backup.zip"`
+      }
+    })
+  } catch (err) {
+    if (err instanceof HttpPayloadError) return c.text(err.message, err.status)
+    return c.text(err instanceof Error ? err.message : String(err), 500)
+  }
 })
 
 app.post("/api/backup/restore", async (c) => {
-  const { base64 } = (await c.req.json()) as { base64: string }
-  if (!base64) return c.text("Missing backup ZIP payload", 400)
-  return c.json(await service.restoreBackup(Buffer.from(base64, "base64")))
+  try {
+    const body = await readJsonBodyWithLimit<{ base64?: string }>(c.req.raw, getMaxBackupBodyBytes())
+    if (typeof body.base64 !== "string" || !body.base64.trim()) {
+      return c.text("Missing backup ZIP payload", 400)
+    }
+    return c.json(await service.restoreBackup(Buffer.from(body.base64, "base64")))
+  } catch (err) {
+    if (err instanceof HttpPayloadError) return c.text(err.message, err.status)
+    return c.text(err instanceof Error ? err.message : String(err), 400)
+  }
 })
 
 const staticRoot = join(__dirname, "public")
@@ -694,12 +943,15 @@ if (existsSync(staticRoot)) {
 
 let emailSyncTimer: ReturnType<typeof setInterval> | null = null
 const lastEmailSyncAt = new Map<string, number>()
+let emailSyncRunning = false
 
 if (process.env.TTAX_NO_LISTEN !== "1") {
-  serve({ fetch: app.fetch, port: PORT }, () => {
-    console.log(`T-Tax Web running on http://localhost:${PORT}`)
+  serve({ fetch: app.fetch, hostname: HOST, port: PORT }, () => {
+    console.log(`T-Tax Web running on http://${HOST}:${PORT}`)
   })
   emailSyncTimer = setInterval(async () => {
+    if (emailSyncRunning) return
+    emailSyncRunning = true
     try {
       const workspaces = service.listWorkspaces()
       const now = Date.now()
@@ -717,6 +969,8 @@ if (process.env.TTAX_NO_LISTEN !== "1") {
       }
     } catch {
       // ignore scheduler error
+    } finally {
+      emailSyncRunning = false
     }
   }, 5 * 60_000)
   emailSyncTimer.unref()
@@ -730,4 +984,4 @@ export function closeWebServer(): void {
   conn.close()
 }
 
-export { app }
+export { app, webSessions, authRateBuckets }

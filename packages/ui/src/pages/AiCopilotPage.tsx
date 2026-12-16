@@ -47,7 +47,9 @@ interface AiCopilotPageProps {
   initialTab?: CopilotTab
   onNavigatePage: (page: "dashboard" | "unsorted" | "transactions" | "converter" | "accounting" | "counterparties" | "apps" | "vault" | "settings") => void
   onOpenTransaction: (txId: string) => void
-  onOpenAccountingTab: (tab: "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "bank" | "aging" | "assets") => void
+  onOpenAccountingTab: (
+    tab: "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "pit" | "inventory" | "bank" | "aging" | "assets"
+  ) => void
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void
 }
 
@@ -179,7 +181,7 @@ export function AiCopilotPage({
   // MCP Hub state
   const [mcpCatalog, setMcpCatalog] = useState<Awaited<ReturnType<typeof transport.getMcpCatalog>> | null>(null)
   const [mcpStatus, setMcpStatus] = useState<McpHostStatus | null>(null)
-  const [mcpPort, setMcpPort] = useState("3939")
+  const [mcpPort, setMcpPort] = useState("54847")
   const [mcpBusy, setMcpBusy] = useState(false)
   const [setupClient, setSetupClient] = useState<SetupClientTab>("claude_desktop")
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
@@ -204,7 +206,7 @@ export function AiCopilotPage({
     transport: "http",
     command: "npx",
     argsText: "-y @modelcontextprotocol/server-filesystem /tmp",
-    url: "http://127.0.0.1:3939/mcp",
+    url: "http://127.0.0.1:54847/mcp",
     bearerToken: ""
   })
   const [testingExtId, setTestingExtId] = useState<string | null>(null)
@@ -283,7 +285,7 @@ export function AiCopilotPage({
     ])
     setMcpCatalog(cat)
     setMcpStatus(st)
-    setMcpPort(String(st.port || 3939))
+    setMcpPort(String(st.port || 54847))
     setExtServers(exts)
   }, [workspace.id, transport])
 
@@ -377,7 +379,9 @@ export function AiCopilotPage({
     }
     if (act.kind === "open_tx") onOpenTransaction(act.target)
     else if (act.kind === "open_accounting") {
-      onOpenAccountingTab(act.target as "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "bank" | "aging" | "assets")
+      onOpenAccountingTab(
+        act.target as "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "pit" | "inventory" | "bank" | "aging" | "assets"
+      )
     } else if (act.kind === "navigate") {
       onNavigatePage(act.target as Parameters<typeof onNavigatePage>[0])
     }
@@ -390,7 +394,7 @@ export function AiCopilotPage({
   }, [auditReport, auditSeverity])
 
   const setupSnippet = useMemo(() => {
-    const url = mcpStatus?.url || "http://127.0.0.1:3939/mcp"
+    const url = mcpStatus?.url || "http://127.0.0.1:54847/mcp"
     const token = mcpStatus?.bearerToken || "YOUR_TOKEN"
     const dataDirMatch = mcpCatalog?.stdioCliHint?.match(/TTAX_DATA_DIR="([^"]+)"/)
     const dataDir = dataDirMatch?.[1] || "~/Library/Application Support/T-Tax"
@@ -1185,7 +1189,7 @@ export function AiCopilotPage({
                           setMcpStatus(await transport.stopMcpHost())
                           onToast("Đã dừng T-Tax Local MCP Server.", "ok")
                         } else {
-                          const p = Number(mcpPort) || 3939
+                          const p = Number(mcpPort) || 54847
                           setMcpStatus(await transport.startMcpHost(p))
                           onToast(`T-Tax MCP Server đang chạy tại http://127.0.0.1:${p}/mcp`, "ok")
                         }

@@ -111,9 +111,9 @@ body.desktop-vibrancy .side {
   -webkit-backdrop-filter: none;
 }
 
-/* Keep macOS Light Mode sidebar layer opaque so CoreText/Skia dark glyphs never halo on vibrancy backing */
+/* Use CSS token --side-bg driven by Tahoe 26 transparency slider (contrast floor >= 0.72 alpha keeps Light glyphs crisp) */
 body.desktop-vibrancy.light:not(.reduce-transparency) .side {
-  background: #EEF0F5;
+  background: var(--side-bg);
 }
 
 body.platform-macos .side {

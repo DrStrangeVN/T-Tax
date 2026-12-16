@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { openTTaxDatabase, TTaxService, VaultStorage } from "@t-tax/db"
-import { TTaxLocalMcpHttpHost } from "@t-tax/mcp"
+import { resolveDefaultMcpPort, TTaxLocalMcpHttpHost } from "@t-tax/mcp"
 import { createMainWindow } from "./window-main.js"
 import { createTrayController, type TrayController } from "./window-tray.js"
 import { registerIpcHandlers } from "./ipc.js"
@@ -36,10 +36,17 @@ function installAppMenu(getMain: () => BrowserWindow | null) {
     const w = getMain()
     if (w && !w.isDestroyed()) w.webContents.send("ttax:menu-command", cmd)
   }
+  const allowDevTools =
+    !app.isPackaged || Boolean(process.env.ELECTRON_RENDERER_URL) || process.env.TTAX_ENABLE_DEVTOOLS === "1"
+
+  const viewSubmenu: MenuItemConstructorOptions[] = [
+    { label: "Thu gọn / Mở rộng Sidebar", click: () => sendCmd("toggle-sidebar") },
+    { role: "reload" },
+    ...(allowDevTools ? [{ role: "toggleDevTools" as const }] : [])
+  ]
+
   const template: MenuItemConstructorOptions[] = [
-    ...(process.platform === "darwin"
-      ? [{ role: "appMenu" as const }]
-      : []),
+    ...(process.platform === "darwin" ? [{ role: "appMenu" as const }] : []),
     {
       label: "Tệp & Chứng từ",
       submenu: [
@@ -52,11 +59,7 @@ function installAppMenu(getMain: () => BrowserWindow | null) {
     { role: "editMenu" },
     {
       label: "Hiển thị",
-      submenu: [
-        { label: "Thu gọn / Mở rộng Sidebar", click: () => sendCmd("toggle-sidebar") },
-        { role: "reload" },
-        { role: "toggleDevTools" }
-      ]
+      submenu: viewSubmenu
     },
     { role: "windowMenu" }
   ]
@@ -87,11 +90,41 @@ app.whenReady().then(() => {
   const defaultWs = service.ensureWorkspace()
   let activeWorkspaceId = defaultWs.id
   const secrets = new SecretVault(userDataDir)
-  const savedMcpToken = service.getAppData<{ bearerToken?: string }>(defaultWs.id, "mcp_host")?.bearerToken
-  const mcpHost = new TTaxLocalMcpHttpHost(service, savedMcpToken ? secrets.decrypt(savedMcpToken) : undefined)
+
+  const mcpCfg = service.getAppData<{ bearerToken?: string; autoStart?: boolean; port?: number }>(defaultWs.id, "mcp_host")
+  const savedMcpToken = mcpCfg?.bearerToken
+  const decryptedMcpToken = savedMcpToken ? secrets.decrypt(savedMcpToken) : ""
+  // Migrate legacy pre-Wave-3 default port (3939) automatically to EcosystemRegistry port 54847
+  const savedPort = mcpCfg?.port === 3939 ? undefined : mcpCfg?.port
+  const preferredPort =
+    process.env.TTAX_MCP_PORT
+      ? resolveDefaultMcpPort()
+      : typeof savedPort === "number" && savedPort >= 1024 && savedPort <= 65535
+        ? savedPort
+        : resolveDefaultMcpPort()
+
+  const syncMcpTokenToTHub = !process.env.TTAX_USER_DATA_DIR || Boolean(process.env.THUB_MCP_TOKENS_PATH?.trim())
+  const mcpHost = new TTaxLocalMcpHttpHost(service, decryptedMcpToken || undefined, preferredPort, {
+    syncToTHub: syncMcpTokenToTHub
+  })
   mcpHost.setDefaultWorkspaceId(activeWorkspaceId)
-  if (!savedMcpToken || !/^(os:|aes:)/.test(savedMcpToken)) {
-    service.saveAppData(defaultWs.id, "mcp_host", { bearerToken: secrets.encrypt(mcpHost.getStatus().bearerToken) })
+  if (!decryptedMcpToken || !savedMcpToken || !/^(os:|aes:|v1:)/.test(savedMcpToken) || mcpCfg?.port === 3939) {
+    service.saveAppData(defaultWs.id, "mcp_host", {
+      ...mcpCfg,
+      bearerToken: secrets.encrypt(mcpHost.getStatus().bearerToken),
+      port: preferredPort,
+      autoStart: mcpCfg?.autoStart !== false
+    })
+  }
+
+  // Auto-start local Streamable HTTP MCP server on 127.0.0.1:54847 (unless explicitly disabled)
+  const shouldAutoStartMcp = process.env.TTAX_MCP_AUTOSTART !== "0" && mcpCfg?.autoStart !== false
+  if (shouldAutoStartMcp) {
+    void mcpHost.start(preferredPort).catch((err) => {
+      console.warn(
+        `[T-Tax MCP] Could not auto-start local MCP server on 127.0.0.1:${preferredPort}: ${err instanceof Error ? err.message : String(err)}`
+      )
+    })
   }
 
   protocol.handle("ttax-vault", async (req) => {
@@ -110,7 +143,9 @@ app.whenReady().then(() => {
           "Content-Type": info.mimetype,
           "Cache-Control": "private, max-age=300",
           "X-Content-Type-Options": "nosniff",
-          ...(/(?:html|xml|svg)/i.test(info.mimetype) ? { "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" } : {})
+          ...(/(?:html|xml|svg)/i.test(info.mimetype)
+            ? { "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" }
+            : {})
         }
       })
     } catch {
@@ -130,7 +165,10 @@ app.whenReady().then(() => {
         trayFile: join(__dirname, "../renderer/tray.html")
       }
 
-  mainWindow = createMainWindow(preloadPath, rendererTarget)
+  const allowDevTools =
+    !app.isPackaged || Boolean(process.env.ELECTRON_RENDERER_URL) || process.env.TTAX_ENABLE_DEVTOOLS === "1"
+
+  mainWindow = createMainWindow(preloadPath, rendererTarget, { allowDevTools })
   installAppMenu(() => mainWindow)
 
   const refreshTrayCount = () => {
@@ -164,9 +202,12 @@ app.whenReady().then(() => {
     }
   })
 
-  // Background IMAP auto-sync scheduler (checks every 5 minutes without blocking shutdown)
+  // Background IMAP auto-sync scheduler with re-entrancy/overlap lock
   const lastSyncRun = new Map<string, number>()
+  let emailSyncRunning = false
   emailSyncTimer = setInterval(async () => {
+    if (emailSyncRunning) return
+    emailSyncRunning = true
     try {
       const wss = service.listWorkspaces()
       const now = Date.now()
@@ -186,13 +227,15 @@ app.whenReady().then(() => {
       }
     } catch {
       // ignore scheduled sync error
+    } finally {
+      emailSyncRunning = false
     }
   }, 5 * 60_000)
   emailSyncTimer.unref()
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().filter((w) => w !== trayCtrl?.popover).length === 0) {
-      mainWindow = createMainWindow(preloadPath, rendererTarget)
+      mainWindow = createMainWindow(preloadPath, rendererTarget, { allowDevTools })
     } else {
       mainWindow?.show()
     }

@@ -11,6 +11,7 @@ import {
   type LLMProviderConfig,
   type Muse2ApiDiscoveryResult,
   type SmartRuleDTO,
+  type ThemeMode,
   type WorkspaceDTO
 } from "@t-tax/core/browser"
 import { useTransport } from "../transport/client.js"
@@ -21,8 +22,12 @@ interface SettingsProps {
   onWorkspaceUpdated: () => void
   isLight: boolean
   setIsLight: (v: boolean) => void
+  themeMode?: ThemeMode
+  setThemeMode?: (m: ThemeMode) => void
   glassIntensity: GlassIntensity
   setGlassIntensity: (g: GlassIntensity) => void
+  glassTransparencyPct?: number
+  setGlassTransparencyPct?: (pct: number) => void
   reduceTransparency: boolean
   setReduceTransparency: (r: boolean) => void
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void
@@ -34,8 +39,12 @@ export function SettingsPage({
   onWorkspaceUpdated,
   isLight,
   setIsLight,
+  themeMode,
+  setThemeMode,
   glassIntensity,
   setGlassIntensity,
+  glassTransparencyPct = 55,
+  setGlassTransparencyPct,
   reduceTransparency,
   setReduceTransparency,
   onToast
@@ -794,36 +803,77 @@ export function SettingsPage({
         )}
 
         {tab === "appearance" && (
-          <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-5 space-y-4">
-            <div className="flex items-center justify-between">
+          <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="font-semibold text-[13px]">Chế độ Sáng / Tối</div>
-                <div className="text-[11.5px] text-[var(--muted)]">Minimal Specular Liquid Glass Light (#F4F5F8) / Dark (#0C0E14)</div>
+                <div className="font-semibold text-[13px]">Chế độ Giao diện (System / Dark / Light)</div>
+                <div className="text-[11.5px] text-[var(--muted)]">
+                  Mặc định theo Hệ thống macOS Tahoe 26 — Minimal Specular Liquid Glass
+                </div>
               </div>
               <div className="seg">
-                <button type="button" className={!isLight ? "on" : ""} onClick={() => setIsLight(false)}>Dark</button>
-                <button type="button" className={isLight ? "on" : ""} onClick={() => setIsLight(true)}>Light</button>
+                {(["system", "dark", "light"] as const).map((m) => {
+                  const active = themeMode ? themeMode === m : (m === "light" ? isLight : m === "dark" && !isLight)
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      className={active ? "on" : ""}
+                      onClick={() => {
+                        if (setThemeMode) setThemeMode(m)
+                        else setIsLight(m === "light")
+                      }}
+                    >
+                      {m === "system" ? "Hệ thống" : m === "dark" ? "Tối" : "Sáng"}
+                    </button>
+                  )
+                })}
               </div>
             </div>
 
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="font-semibold text-[13px]">Cường độ Kính mờ</div>
-                <div className="text-[11.5px] text-[var(--muted)]">Chỉ áp dụng lên lớp điều hướng & chrome nổi (Tahoe 26)</div>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-[13px]">Độ trong suốt Kính mờ Tahoe 26 (0–100%)</div>
+                  <div className="text-[11.5px] text-[var(--muted)]">
+                    Điều chỉnh tinh tế lớp Liquid Glass (0% đặc · 55% cân bằng · 85–100% kính trong) — tự bảo toàn độ tương phản chữ
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="tag tnum font-mono">{reduceTransparency ? "0% (RT)" : `${glassTransparencyPct}%`}</span>
+                  <div className="seg">
+                    {(["solid", "balanced", "clear"] as const).map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        className={glassIntensity === g ? "on" : ""}
+                        onClick={() => setGlassIntensity(g)}
+                      >
+                        {g === "solid" ? "Đặc" : g === "balanced" ? "Cân bằng" : "Trong"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
-              <div className="seg">
-                {(["clear", "balanced", "solid"] as const).map((g) => (
-                  <button key={g} type="button" className={glassIntensity === g ? "on" : ""} onClick={() => setGlassIntensity(g)}>
-                    {g === "clear" ? "Trong" : g === "balanced" ? "Cân bằng" : "Đặc"}
-                  </button>
-                ))}
-              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                disabled={reduceTransparency}
+                aria-label="Độ trong suốt kính mờ Liquid Glass"
+                value={reduceTransparency ? 0 : glassTransparencyPct}
+                onChange={(e) => setGlassTransparencyPct?.(Number(e.target.value))}
+                className="w-full accent-[var(--cyan)] cursor-pointer disabled:opacity-40"
+              />
             </div>
 
             <div className="flex items-center justify-between">
               <div>
                 <div className="font-semibold text-[13px]">Giảm độ trong suốt (Reduce Transparency)</div>
-                <div className="text-[11.5px] text-[var(--muted)]">Tự đồng bộ với Accessibility của macOS</div>
+                <div className="text-[11.5px] text-[var(--muted)]">
+                  Tự đồng bộ trực tiếp với macOS Accessibility (com.apple.universalaccess)
+                </div>
               </div>
               <label className="sw">
                 <input

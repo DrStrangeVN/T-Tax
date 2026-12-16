@@ -10,7 +10,7 @@ import type { VaultStorage } from "./vault.js"
 const BACKUP_FORMAT_VERSION = "t-tax-backup-v2"
 const LEGACY_FORMAT_VERSION = "t-tax-backup-v1"
 type Row = Record<string, unknown>
-type TableSpec = { name: string; table: AnySQLiteTable; parent?: { table: AnySQLiteTable; key: string } }
+type TableSpec = { name: string; table: AnySQLiteTable; parent?: { table: AnySQLiteTable; key: string }; optionalInV2?: boolean }
 
 // Order follows foreign keys. Shared FX/legal caches do not belong to a workspace.
 const TABLES: TableSpec[] = [
@@ -34,6 +34,11 @@ const TABLES: TableSpec[] = [
   { name: "progress_jobs", table: schema.progressJobs },
   { name: "smart_rules", table: schema.smartRules },
   { name: "fixed_assets", table: schema.fixedAssets },
+  { name: "fixed_asset_depreciation_runs", table: schema.fixedAssetDepreciationRuns, optionalInV2: true },
+  { name: "pit_employees", table: schema.pitEmployees, optionalInV2: true },
+  { name: "pit_payroll_entries", table: schema.pitPayrollEntries, optionalInV2: true },
+  { name: "inventory_items", table: schema.inventoryItems, optionalInV2: true },
+  { name: "inventory_movements", table: schema.inventoryMovements, optionalInV2: true },
   { name: "ai_chat_sessions", table: schema.aiChatSessions },
   { name: "ai_chat_messages", table: schema.aiChatMessages, parent: { table: schema.aiChatSessions, key: "sessionId" } }
 ]
@@ -51,6 +56,13 @@ const REFERENCES = [
   ["bank_statement_matches", "statementId", "bank_statements"],
   ["bank_statement_matches", "transactionId", "transactions"],
   ["fixed_assets", "sourceTransactionId", "transactions"],
+  ["fixed_asset_depreciation_runs", "assetId", "fixed_assets"],
+  ["fixed_asset_depreciation_runs", "journalEntryId", "journal_entries"],
+  ["pit_payroll_entries", "employeeId", "pit_employees"],
+  ["pit_payroll_entries", "journalEntryId", "journal_entries"],
+  ["inventory_movements", "itemId", "inventory_items"],
+  ["inventory_movements", "transactionId", "transactions"],
+  ["inventory_movements", "journalEntryId", "journal_entries"],
   ["ai_chat_messages", "sessionId", "ai_chat_sessions"]
 ] as const
 const TABLE_BY_NAME = new Map(TABLES.map((spec) => [spec.name, spec]))
@@ -204,7 +216,7 @@ export async function restoreWorkspaceBackupZip(db: TTaxDb, vault: VaultStorage,
   if (workspace.lockDate && (!/^\d{4}-\d{2}-\d{2}$/.test(workspace.lockDate) || Number.isNaN(Date.parse(workspace.lockDate)) || new Date(workspace.lockDate).toISOString().slice(0, 10) !== workspace.lockDate)) throw new Error("Ngày khóa sổ trong bản sao lưu không hợp lệ.")
   const tables = new Map<string, Row[]>()
   for (const spec of TABLES) {
-    const value = await readJson(`${spec.name}.json`, manifest.format === BACKUP_FORMAT_VERSION)
+    const value = await readJson(`${spec.name}.json`, manifest.format === BACKUP_FORMAT_VERSION && !spec.optionalInV2)
     if (!Array.isArray(value)) throw new Error(`Bảng sao lưu không hợp lệ: ${spec.name}`)
     const rows = value.map((row, index) => validateRow(row, spec.table, `${spec.name}[${index}]`))
     if (new Set(rows.map((row) => row.id)).size !== rows.length) throw new Error(`Trùng mã trong bản sao lưu: ${spec.name}`)

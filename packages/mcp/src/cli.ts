@@ -2,7 +2,7 @@
 /**
  * T-Tax Model Context Protocol (MCP v2) Standalone Server.
  * - Default transport: stdio (for Claude Desktop, Cursor, Antigravity, Windsurf, Claude Code, Gemini CLI)
- * - Streamable HTTP transport: TRANSPORT=http PORT=3939 TTAX_MCP_TOKEN=... node dist/cli.js
+ * - Streamable HTTP transport: TRANSPORT=http TTAX_MCP_PORT=54847 TTAX_MCP_TOKEN=... node dist/cli.js
  *
  * IMPORTANT: Never log to stdout in stdio mode — stdout carries JSON-RPC frames.
  */
@@ -11,7 +11,7 @@ import { join } from "node:path"
 import { serveStdio } from "@modelcontextprotocol/server/stdio"
 import { openTTaxDatabase, TTaxService, VaultStorage } from "@t-tax/db"
 import { createTTaxMcpServer } from "./server.js"
-import { TTaxLocalMcpHttpHost } from "./http-host.js"
+import { resolveDefaultMcpPort, TTaxLocalMcpHttpHost } from "./http-host.js"
 
 function resolveDefaultDataDir(): string {
   if (process.env.TTAX_DATA_DIR) return process.env.TTAX_DATA_DIR
@@ -39,8 +39,8 @@ async function main() {
   const defaultWorkspaceId = process.env.TTAX_WORKSPACE_ID || ws.id
 
   if (process.env.TRANSPORT === "http") {
-    const port = Number(process.env.PORT ?? 3939)
-    const host = new TTaxLocalMcpHttpHost(service, process.env.TTAX_MCP_TOKEN)
+    const port = Number(process.env.TTAX_MCP_PORT ?? process.env.PORT ?? resolveDefaultMcpPort())
+    const host = new TTaxLocalMcpHttpHost(service, process.env.TTAX_MCP_TOKEN, port)
     host.setDefaultWorkspaceId(defaultWorkspaceId)
     const st = await host.start(port)
     console.error(`[t-tax-mcp] Streamable HTTP listening at ${st.url} (dataDir=${dataDir})`)

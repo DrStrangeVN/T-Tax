@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useRef, useState, useCallback } from "react"
 import { Upload } from "lucide-react"
-import type { GlassIntensity, SidebarMode, UiPreferences, WorkspaceDTO } from "@t-tax/core"
+import type { GlassIntensity, SidebarMode, ThemeMode, UiPreferences, WorkspaceDTO } from "@t-tax/core"
+import type { AccountingTabId } from "./pages/AccountingPage.js"
 import { useTransport, smartIngestFileList } from "./transport/client.js"
 import { LiquidShell, type NavPage } from "./components/LiquidShell.js"
 import { CommandPalette } from "./components/CommandPalette.js"
@@ -31,14 +32,66 @@ const NAV_ORDER: NavPage[] = [
 
 const PREFS_KEY = "ttax:ui-prefs:v1"
 
+function intensityToTransparencyPct(intensity: GlassIntensity): number {
+  if (intensity === "solid") return 0
+  if (intensity === "clear") return 85
+  return 55
+}
+
+function transparencyPctToIntensity(pct: number): GlassIntensity {
+  if (pct <= 15) return "solid"
+  if (pct >= 75) return "clear"
+  return "balanced"
+}
+
+function getSystemPrefersDark(): boolean {
+  try {
+    return typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : true
+  } catch {
+    return true
+  }
+}
+
+function getSystemReducedTransparency(): boolean {
+  try {
+    return typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-transparency: reduce)").matches
+      : false
+  } catch {
+    return false
+  }
+}
+
 function loadUiPrefs(): UiPreferences {
   try {
     const raw = localStorage.getItem(PREFS_KEY)
-    if (!raw) return { isLight: false, glassIntensity: "balanced", sidebarMode: "expanded" }
+    if (!raw) {
+      return {
+        isLight: !getSystemPrefersDark(),
+        themeMode: "system",
+        glassIntensity: "balanced",
+        glassTransparencyPct: 55,
+        sidebarMode: "expanded"
+      }
+    }
     const p = JSON.parse(raw) as Partial<UiPreferences>
+    const themeMode: ThemeMode =
+      p.themeMode === "light" || p.themeMode === "dark" || p.themeMode === "system"
+        ? p.themeMode
+        : "system"
+    const glassIntensity: GlassIntensity =
+      p.glassIntensity === "clear" || p.glassIntensity === "solid" ? p.glassIntensity : "balanced"
+    const glassTransparencyPct =
+      typeof p.glassTransparencyPct === "number" && Number.isFinite(p.glassTransparencyPct)
+        ? Math.max(0, Math.min(100, Math.round(p.glassTransparencyPct)))
+        : intensityToTransparencyPct(glassIntensity)
     return {
-      isLight: Boolean(p.isLight),
-      glassIntensity: p.glassIntensity === "clear" || p.glassIntensity === "solid" ? p.glassIntensity : "balanced",
+      isLight: themeMode === "light" ? true : themeMode === "dark" ? false : !getSystemPrefersDark(),
+      themeMode,
+      glassIntensity,
+      glassTransparencyPct,
       sidebarMode: p.sidebarMode === "rail" || p.sidebarMode === "collapsed" ? p.sidebarMode : "expanded",
       activeWorkspaceId: typeof p.activeWorkspaceId === "string" ? p.activeWorkspaceId : undefined,
       visibleCols: Array.isArray(p.visibleCols) ? p.visibleCols : undefined,
@@ -46,7 +99,13 @@ function loadUiPrefs(): UiPreferences {
       hkdSector: p.hkdSector
     }
   } catch {
-    return { isLight: false, glassIntensity: "balanced", sidebarMode: "expanded" }
+    return {
+      isLight: !getSystemPrefersDark(),
+      themeMode: "system",
+      glassIntensity: "balanced",
+      glassTransparencyPct: 55,
+      sidebarMode: "expanded"
+    }
   }
 }
 
@@ -61,9 +120,21 @@ export function TTaxApp() {
   const [complianceWarnings, setComplianceWarnings] = useState(0)
   const [unmatchedBankCount, setUnmatchedBankCount] = useState(0)
 
-  const [isLight, setIsLight] = useState(initialPrefs.isLight)
-  const [glassIntensity, setGlassIntensity] = useState<GlassIntensity>(initialPrefs.glassIntensity)
-  const [reduceTransparency, setReduceTransparency] = useState(false)
+  const [themeMode, setThemeMode] = useState<ThemeMode>(initialPrefs.themeMode ?? "system")
+  const [systemDark, setSystemDark] = useState<boolean>(() => getSystemPrefersDark())
+  const isLight = themeMode === "light" || (themeMode === "system" && !systemDark)
+  const setIsLight = useCallback((v: boolean) => setThemeMode(v ? "light" : "dark"), [])
+  const [glassTransparencyPct, setGlassTransparencyPctState] = useState<number>(
+    initialPrefs.glassTransparencyPct ?? intensityToTransparencyPct(initialPrefs.glassIntensity)
+  )
+  const glassIntensity: GlassIntensity = transparencyPctToIntensity(glassTransparencyPct)
+  const setGlassIntensity = useCallback((g: GlassIntensity) => {
+    setGlassTransparencyPctState(intensityToTransparencyPct(g))
+  }, [])
+  const setGlassTransparencyPct = useCallback((pct: number) => {
+    setGlassTransparencyPctState(Math.max(0, Math.min(100, Math.round(pct))))
+  }, [])
+  const [reduceTransparency, setReduceTransparency] = useState<boolean>(() => getSystemReducedTransparency())
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>(initialPrefs.sidebarMode)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [cmdOpen, setCmdOpen] = useState(false)
@@ -82,9 +153,7 @@ export function TTaxApp() {
   const [txOpenNewSignal, setTxOpenNewSignal] = useState(0)
   const [txInspectorOpen, setTxInspectorOpen] = useState(false)
   const [focusTxId, setFocusTxId] = useState<string | null>(null)
-  const [accountingTabPreset, setAccountingTabPreset] = useState<
-    "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "bank" | "aging" | "assets" | undefined
-  >(undefined)
+  const [accountingTabPreset, setAccountingTabPreset] = useState<AccountingTabId | undefined>(undefined)
   const [copilotTabPreset, setCopilotTabPreset] = useState<"chat" | "audit" | "forecast" | "mcp">("chat")
   const [accountingNewModalSignal, setAccountingNewModalSignal] = useState(0)
   const [counterpartySearchPreset, setCounterpartySearchPreset] = useState("")
@@ -119,8 +188,33 @@ export function TTaxApp() {
   }, [])
 
   useEffect(() => {
-    savePrefsPatch({ isLight, glassIntensity, sidebarMode, activeWorkspaceId: activeWsId || undefined })
-  }, [isLight, glassIntensity, sidebarMode, activeWsId, savePrefsPatch])
+    savePrefsPatch({
+      isLight,
+      themeMode,
+      glassIntensity,
+      glassTransparencyPct,
+      sidebarMode,
+      activeWorkspaceId: activeWsId || undefined
+    })
+  }, [isLight, themeMode, glassIntensity, glassTransparencyPct, sidebarMode, activeWsId, savePrefsPatch])
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return
+    const mq = window.matchMedia("(prefers-color-scheme: dark)")
+    const onChange = (ev: MediaQueryListEvent) => setSystemDark(ev.matches)
+    setSystemDark(mq.matches)
+    mq.addEventListener?.("change", onChange)
+
+    const rtMq = window.matchMedia("(prefers-reduced-transparency: reduce)")
+    const onRtChange = (ev: MediaQueryListEvent) => setReduceTransparency(ev.matches)
+    if (rtMq.matches) setReduceTransparency(true)
+    rtMq.addEventListener?.("change", onRtChange)
+
+    return () => {
+      mq.removeEventListener?.("change", onChange)
+      rtMq.removeEventListener?.("change", onRtChange)
+    }
+  }, [])
 
   useEffect(() => {
     if (activeWsId) {
@@ -174,7 +268,7 @@ export function TTaxApp() {
     refreshCounts()
   }, [refreshCounts])
 
-  // Sync body & html classes for Liquid Glass theme, intensity, accessibility & sidebar rail/collapsed
+  // Sync body & html classes + Tahoe 26 0–100% Liquid Glass slider variables with Light/Dark/Reduce Transparency contrast
   useEffect(() => {
     const b = document.body
     const root = document.documentElement
@@ -189,11 +283,43 @@ export function TTaxApp() {
     b.classList.toggle("platform-macos", transport.platform === "macos")
     b.classList.toggle("desktop-vibrancy", transport.isDesktop && transport.platform === "macos")
     b.classList.toggle("web-mode", !transport.isDesktop)
-    transport.setThemeSource?.(isLight ? "light" : "dark")
-  }, [isLight, glassIntensity, reduceTransparency, sidebarMode, mobileNavOpen, transport])
+
+    const managedVars = ["--side-bg", "--bg", "--sheet-bg", "--panel", "--glass-blur"]
+    if (reduceTransparency) {
+      for (const v of managedVars) root.style.removeProperty(v)
+    } else {
+      // t = 0 (opaque solid 100% alpha) -> 1 (maximum Tahoe 26 glass transparency), keeping WCAG AA text contrast intact
+      const t = Math.max(0, Math.min(1, glassTransparencyPct / 100))
+      const blurPx = Math.round(t * 28)
+      const satPct = Math.round(100 + t * 55)
+      if (isLight) {
+        const sideAlpha = Number((1.0 - t * 0.28).toFixed(3))
+        const bgAlpha = Number((1.0 - t * 0.26).toFixed(3))
+        const sheetAlpha = Number((1.0 - t * 0.10).toFixed(3))
+        const panelAlpha = Number((1.0 - t * 0.24).toFixed(3))
+        root.style.setProperty("--side-bg", `rgba(244, 246, 250, ${sideAlpha})`)
+        root.style.setProperty("--bg", `rgba(238, 241, 246, ${bgAlpha})`)
+        root.style.setProperty("--sheet-bg", `rgba(255, 255, 255, ${sheetAlpha})`)
+        root.style.setProperty("--panel", `rgba(255, 255, 255, ${panelAlpha})`)
+      } else {
+        const sideAlpha = Number((1.0 - t * 0.50).toFixed(3))
+        const bgAlpha = Number((1.0 - t * 0.62).toFixed(3))
+        const sheetAlpha = Number((1.0 - t * 0.15).toFixed(3))
+        const panelAlpha = Number((0.08 - t * 0.052).toFixed(3))
+        root.style.setProperty("--side-bg", `rgba(15, 19, 27, ${sideAlpha})`)
+        root.style.setProperty("--bg", `rgba(17, 21, 30, ${bgAlpha})`)
+        root.style.setProperty("--sheet-bg", `rgba(17, 21, 30, ${sheetAlpha})`)
+        root.style.setProperty("--panel", `rgba(255, 255, 255, ${panelAlpha})`)
+      }
+      root.style.setProperty("--glass-blur", blurPx > 0 ? `blur(${blurPx}px) saturate(${satPct}%)` : "none")
+    }
+
+    transport.setThemeSource?.(themeMode)
+  }, [isLight, themeMode, glassIntensity, glassTransparencyPct, reduceTransparency, sidebarMode, mobileNavOpen, transport])
 
   useEffect(() => {
     const offTheme = transport.onNativeThemeChange?.((info) => {
+      setSystemDark(info.shouldUseDarkColors)
       setReduceTransparency(info.reduceTransparency)
     })
     const offDrop = transport.onFilesDroppedFromTray?.(() => {
@@ -355,7 +481,7 @@ export function TTaxApp() {
         complianceWarnings={complianceWarnings}
         unmatchedBankCount={unmatchedBankCount}
         isLight={isLight}
-        onToggleTheme={() => setIsLight((v) => !v)}
+        onToggleTheme={() => setThemeMode(isLight ? "dark" : "light")}
         sidebarMode={sidebarMode}
         onChangeSidebarMode={(mode) => {
           userPinnedSidebarRef.current = true
@@ -486,8 +612,12 @@ export function TTaxApp() {
               onWorkspaceUpdated={loadWorkspaces}
               isLight={isLight}
               setIsLight={setIsLight}
+              themeMode={themeMode}
+              setThemeMode={setThemeMode}
               glassIntensity={glassIntensity}
               setGlassIntensity={setGlassIntensity}
+              glassTransparencyPct={glassTransparencyPct}
+              setGlassTransparencyPct={setGlassTransparencyPct}
               reduceTransparency={reduceTransparency}
               setReduceTransparency={setReduceTransparency}
               onToast={showToast}
@@ -538,7 +668,7 @@ export function TTaxApp() {
         workspaceId={activeWorkspace.id}
         workspaces={workspaces}
         onSwitchWorkspace={setActiveWsId}
-        onToggleTheme={() => setIsLight((v) => !v)}
+        onToggleTheme={() => setThemeMode(isLight ? "dark" : "light")}
         onQuickExport={async (kind) => {
           if (kind === "vat01_xml") {
             const res = await transport.exportHtkk01GtgtXml?.(activeWorkspace.id)

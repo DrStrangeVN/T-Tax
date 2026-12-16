@@ -412,10 +412,102 @@ CREATE TABLE IF NOT EXISTS fixed_assets (
   department TEXT,
   status TEXT NOT NULL DEFAULT 'active',
   last_depreciated_period TEXT,
+  disposal_date TEXT,
+  disposal_proceeds_vnd INTEGER,
+  disposal_voucher_no TEXT,
   source_transaction_id TEXT REFERENCES transactions(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
 );
 CREATE INDEX IF NOT EXISTS fa_ws_status_idx ON fixed_assets(workspace_id, status);
+
+CREATE TABLE IF NOT EXISTS fixed_asset_depreciation_runs (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  asset_id TEXT NOT NULL REFERENCES fixed_assets(id) ON DELETE CASCADE,
+  period_ym TEXT NOT NULL,
+  amount_vnd INTEGER NOT NULL DEFAULT 0,
+  prorated_days INTEGER,
+  days_in_month INTEGER,
+  journal_entry_id TEXT REFERENCES journal_entries(id) ON DELETE SET NULL,
+  voucher_no TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS fadr_asset_period_uq ON fixed_asset_depreciation_runs(asset_id, period_ym);
+CREATE INDEX IF NOT EXISTS fadr_ws_period_idx ON fixed_asset_depreciation_runs(workspace_id, period_ym);
+
+CREATE TABLE IF NOT EXISTS pit_employees (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  tax_code TEXT,
+  citizen_id TEXT,
+  contract_type TEXT NOT NULL DEFAULT 'labor_contract',
+  dependent_count INTEGER NOT NULL DEFAULT 0,
+  base_salary_vnd INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pit_emp_ws_code_uq ON pit_employees(workspace_id, code);
+
+CREATE TABLE IF NOT EXISTS pit_payroll_entries (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES pit_employees(id) ON DELETE CASCADE,
+  period_ym TEXT NOT NULL,
+  gross_income_vnd INTEGER NOT NULL DEFAULT 0,
+  non_taxable_allowance_vnd INTEGER NOT NULL DEFAULT 0,
+  social_insurance_vnd INTEGER NOT NULL DEFAULT 0,
+  personal_deduction_vnd INTEGER NOT NULL DEFAULT 0,
+  dependent_count INTEGER NOT NULL DEFAULT 0,
+  dependent_deduction_vnd INTEGER NOT NULL DEFAULT 0,
+  taxable_income_vnd INTEGER NOT NULL DEFAULT 0,
+  pit_withheld_vnd INTEGER NOT NULL DEFAULT 0,
+  net_pay_vnd INTEGER NOT NULL DEFAULT 0,
+  journal_entry_id TEXT REFERENCES journal_entries(id) ON DELETE SET NULL,
+  voucher_no TEXT,
+  created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+);
+CREATE INDEX IF NOT EXISTS pit_pay_ws_period_idx ON pit_payroll_entries(workspace_id, period_ym);
+CREATE INDEX IF NOT EXISTS pit_pay_emp_idx ON pit_payroll_entries(employee_id, period_ym);
+
+CREATE TABLE IF NOT EXISTS inventory_items (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  sku TEXT NOT NULL,
+  name TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT 'Cái',
+  account_code TEXT NOT NULL DEFAULT '156',
+  cogs_account_code TEXT NOT NULL DEFAULT '632',
+  costing_method TEXT NOT NULL DEFAULT 'weighted_average',
+  quantity_on_hand REAL NOT NULL DEFAULT 0,
+  average_unit_cost_vnd INTEGER NOT NULL DEFAULT 0,
+  total_value_vnd INTEGER NOT NULL DEFAULT 0,
+  reorder_level REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS inv_item_ws_sku_uq ON inventory_items(workspace_id, sku);
+
+CREATE TABLE IF NOT EXISTS inventory_movements (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  item_id TEXT NOT NULL REFERENCES inventory_items(id) ON DELETE CASCADE,
+  movement_type TEXT NOT NULL,
+  movement_date TEXT NOT NULL,
+  voucher_no TEXT NOT NULL,
+  quantity REAL NOT NULL DEFAULT 0,
+  unit_cost_vnd INTEGER NOT NULL DEFAULT 0,
+  total_cost_vnd INTEGER NOT NULL DEFAULT 0,
+  remaining_qty_after REAL NOT NULL DEFAULT 0,
+  avg_cost_after_vnd INTEGER NOT NULL DEFAULT 0,
+  counter_account TEXT,
+  transaction_id TEXT REFERENCES transactions(id) ON DELETE SET NULL,
+  journal_entry_id TEXT REFERENCES journal_entries(id) ON DELETE SET NULL,
+  note TEXT,
+  created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+);
+CREATE INDEX IF NOT EXISTS inv_mv_ws_item_date_idx ON inventory_movements(workspace_id, item_id, movement_date);
+CREATE INDEX IF NOT EXISTS inv_mv_item_idx ON inventory_movements(item_id);
 
 CREATE TABLE IF NOT EXISTS ai_chat_sessions (
   id TEXT PRIMARY KEY,
@@ -487,7 +579,18 @@ export function openTTaxDatabase(dbPath: string): DatabaseConnection {
   if (!bsCols.some((c) => c.name === "suggested_batch_tx_ids_json")) {
     sqlite.exec("ALTER TABLE bank_statements ADD COLUMN suggested_batch_tx_ids_json TEXT")
   }
+  const faCols = sqlite.prepare("PRAGMA table_info(fixed_assets)").all() as Array<{ name: string }>
+  if (!faCols.some((c) => c.name === "disposal_date")) {
+    sqlite.exec("ALTER TABLE fixed_assets ADD COLUMN disposal_date TEXT")
+  }
+  if (!faCols.some((c) => c.name === "disposal_proceeds_vnd")) {
+    sqlite.exec("ALTER TABLE fixed_assets ADD COLUMN disposal_proceeds_vnd INTEGER")
+  }
+  if (!faCols.some((c) => c.name === "disposal_voucher_no")) {
+    sqlite.exec("ALTER TABLE fixed_assets ADD COLUMN disposal_voucher_no TEXT")
+  }
   const db = drizzle(sqlite, { schema })
+  backfillLegacyFixedAssetRuns(sqlite)
   seedLegalRules(db)
   migrateAccountCatalog(db)
   return {
@@ -495,6 +598,81 @@ export function openTTaxDatabase(dbPath: string): DatabaseConnection {
     db,
     close: () => sqlite.close()
   }
+}
+
+/**
+ * Idempotently backfills `fixed_asset_depreciation_runs` when upgrading a pre-Wave-3 database
+ * that already recorded `last_depreciated_period` / `posted_by = 'depreciation_job'` entries.
+ * Prevents double-depreciation of pre-upgrade months and preserves `last_depreciated_period` on reversal.
+ */
+function backfillLegacyFixedAssetRuns(sqlite: Database.Database): void {
+  const legacyAssets = sqlite
+    .prepare(
+      `SELECT fa.id, fa.workspace_id AS workspaceId, fa.code, fa.last_depreciated_period AS lastPeriod,
+              fa.accumulated_depreciation_vnd AS accDep, fa.original_cost_vnd AS origCost,
+              fa.residual_value_vnd AS resVal, fa.useful_life_months AS life
+       FROM fixed_assets fa
+       WHERE fa.last_depreciated_period IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM fixed_asset_depreciation_runs r WHERE r.asset_id = fa.id)`
+    )
+    .all() as Array<{
+    id: string
+    workspaceId: string
+    code: string
+    lastPeriod: string
+    accDep: number
+    origCost: number
+    resVal: number
+    life: number
+  }>
+
+  if (legacyAssets.length === 0) return
+
+  const findJournalLines = sqlite.prepare(
+    `SELECT je.id AS entryId, je.voucher_no AS voucherNo, substr(je.voucher_date, 1, 7) AS periodYm,
+            jl.amount_vnd AS amountVnd, jl.description AS description
+     FROM journal_entries je
+     JOIN journal_lines jl ON jl.entry_id = je.id
+     WHERE je.workspace_id = ? AND je.posted_by = 'depreciation_job'
+     ORDER BY je.voucher_date ASC`
+  )
+  const insertRun = sqlite.prepare(
+    `INSERT OR IGNORE INTO fixed_asset_depreciation_runs
+      (id, workspace_id, asset_id, period_ym, amount_vnd, journal_entry_id, voucher_no)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  )
+
+  const tx = sqlite.transaction(() => {
+    for (const asset of legacyAssets) {
+      const depLines = findJournalLines.all(asset.workspaceId) as Array<{
+        entryId: string
+        voucherNo: string
+        periodYm: string
+        amountVnd: number
+        description: string
+      }>
+      let insertedAny = false
+      for (const ln of depLines) {
+        if (!ln.description || !ln.description.includes(asset.code)) continue
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(ln.periodYm)) continue
+        insertRun.run(randomUUID(), asset.workspaceId, asset.id, ln.periodYm, ln.amountVnd, ln.entryId, ln.voucherNo)
+        insertedAny = true
+      }
+      if (!insertedAny && /^\d{4}-(0[1-9]|1[0-2])$/.test(asset.lastPeriod)) {
+        const monthly = asset.life > 0 ? Math.round(Math.max(0, asset.origCost - asset.resVal) / asset.life) : 0
+        insertRun.run(
+          randomUUID(),
+          asset.workspaceId,
+          asset.id,
+          asset.lastPeriod,
+          Math.min(asset.accDep, monthly || asset.accDep),
+          null,
+          `LEGACY-${asset.lastPeriod.replace("-", "")}`
+        )
+      }
+    }
+  })
+  tx()
 }
 
 function migrateAccountCatalog(db: TTaxDb): void {
@@ -551,10 +729,19 @@ export function seedLegalRules(db: TTaxDb): void {
   const existing = db.select({ ruleKey: schema.legalRulesCache.ruleKey }).from(schema.legalRulesCache).all()
   const existingKeys = new Set(existing.map((e) => e.ruleKey))
   for (const rule of DEFAULT_VN_LEGAL_RULES) {
-    if (rule.ruleKey === "vat_non_cash_threshold" && existingKeys.has(rule.ruleKey)) {
-      db.update(schema.legalRulesCache).set({ documentRef: rule.documentRef, effectiveFrom: rule.effectiveFrom, payloadJson: JSON.stringify(rule.payload) }).where(eq(schema.legalRulesCache.ruleKey, rule.ruleKey)).run()
-    }
-    if (!existingKeys.has(rule.ruleKey)) {
+    if (existingKeys.has(rule.ruleKey)) {
+      db.update(schema.legalRulesCache)
+        .set({
+          title: rule.title,
+          documentRef: rule.documentRef,
+          effectiveFrom: rule.effectiveFrom,
+          expiresAt: rule.expiresAt,
+          replacedBy: rule.replacedBy ?? null,
+          payloadJson: JSON.stringify(rule.payload)
+        })
+        .where(eq(schema.legalRulesCache.ruleKey, rule.ruleKey))
+        .run()
+    } else {
       db.insert(schema.legalRulesCache)
         .values({
           ruleKey: rule.ruleKey,

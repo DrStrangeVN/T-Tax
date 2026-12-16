@@ -1,9 +1,12 @@
 import { isolatePreviewHtml, svgImageSource } from "../utils/preview-security.js"
 import React, { useEffect, useState, useCallback } from "react"
-import { Mail, FilePlus2, Landmark, FileSpreadsheet, RefreshCw, Download, X, Plus, Trash2, Clock, Upload, Scale, AlertTriangle, CheckCircle2 } from "lucide-react"
+import { Mail, FilePlus2, Landmark, FileSpreadsheet, RefreshCw, Download, X, Plus, Trash2, Clock, Upload, Scale, AlertTriangle, CheckCircle2, Link2 } from "lucide-react"
 import {
+  DEFAULT_TCRM_BASE_URL,
   EMAIL_PROVIDER_PRESETS,
   VIETNAM_BANKS,
+  type CrmInvoiceImportResult,
+  type CrmInvoicePayload,
   type GdtCaptchaChallenge,
   type GdtInvoiceSummary,
   type GdtReconciliationReport,
@@ -23,7 +26,12 @@ interface MiniAppsProps {
 
 export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsProps) {
   const transport = useTransport()
-  const [activeApp, setActiveApp] = useState<"hub" | "email" | "invoice" | "gdt" | "import">("hub")
+  const [activeApp, setActiveApp] = useState<"hub" | "email" | "invoice" | "gdt" | "import" | "crm">("hub")
+  const [crmBaseUrl, setCrmBaseUrl] = useState(DEFAULT_TCRM_BASE_URL)
+  const [crmToken, setCrmToken] = useState("")
+  const [crmJsonInput, setCrmJsonInput] = useState("")
+  const [crmBusy, setCrmBusy] = useState(false)
+  const [crmResult, setCrmResult] = useState<CrmInvoiceImportResult | null>(null)
 
   // Email IMAP State
   const [emailServers, setEmailServers] = useState<Array<Record<string, unknown>>>([])
@@ -372,6 +380,13 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
         desc: "Ánh xạ cột tự động từ file Excel kế toán cũ hoặc TaxHacker CSV, tự tạo danh mục & dự án còn thiếu.",
         icon: FileSpreadsheet,
         tag: "CSV / XLSX"
+      },
+      {
+        id: "crm",
+        title: "Đồng bộ Hóa đơn từ T-CRM (:18820)",
+        desc: "Kéo hóa đơn khách hàng từ T-CRM localhost hoặc nạp lô JSON, ánh xạ MST/VAT/thanh toán chống trùng theo crmInvoiceId.",
+        icon: Link2,
+        tag: "T-CRM Bridge"
       }
     ] as const
 
@@ -1061,6 +1076,126 @@ export function MiniAppsPage({ workspace, onRefreshCounts, onToast }: MiniAppsPr
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeApp === "crm" && (
+          <div className="max-w-[780px] space-y-4">
+            <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-3">
+              <div>
+                <h3 className="text-[14px] font-semibold">Cầu nối T-CRM ↔ T-Tax (Idempotent theo crmInvoiceId)</h3>
+                <p className="text-[12px] text-[var(--muted)] mt-0.5">
+                  Chỉ kết nối localhost (127.0.0.1 / localhost). Tự động ánh xạ MST khách hàng, dòng hàng, thuế suất GTGT và bỏ qua hóa đơn đã đồng bộ.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-[var(--muted)] mb-1">Địa chỉ T-CRM cục bộ</label>
+                  <input
+                    value={crmBaseUrl}
+                    onChange={(e) => setCrmBaseUrl(e.target.value)}
+                    placeholder="http://127.0.0.1:18820"
+                    className="w-full h-9 px-3 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] text-[12px] font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[var(--muted)] mb-1">Bearer Token T-CRM (tùy chọn)</label>
+                  <input
+                    type="password"
+                    value={crmToken}
+                    onChange={(e) => setCrmToken(e.target.value)}
+                    placeholder="Để trống nếu không yêu cầu"
+                    className="w-full h-9 px-3 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] text-[12px]"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={crmBusy}
+                  onClick={async () => {
+                    if (!transport.importCrmInvoices) return
+                    setCrmBusy(true)
+                    try {
+                      const res = await transport.importCrmInvoices(workspace.id, {
+                        crmBaseUrl: crmBaseUrl.trim() || DEFAULT_TCRM_BASE_URL,
+                        bearerToken: crmToken.trim() || undefined
+                      })
+                      setCrmResult(res)
+                      onRefreshCounts()
+                      onToast(
+                        `Đồng bộ T-CRM xong: nạp mới ${res.imported}, bỏ qua trùng ${res.skippedDuplicates}, lỗi ${res.errors.length}.`,
+                        res.errors.length > 0 ? "warn" : "ok"
+                      )
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : "Không thể đồng bộ từ T-CRM", "err")
+                    } finally {
+                      setCrmBusy(false)
+                    }
+                  }}
+                  className="pb"
+                >
+                  <RefreshCw size={13} className={crmBusy ? "animate-spin" : ""} />
+                  <span>Đồng bộ từ T-CRM (:18820)</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-2.5">
+              <div className="text-[12.5px] font-semibold">Hoặc nạp trực tiếp JSON Hóa đơn T-CRM</div>
+              <textarea
+                rows={5}
+                value={crmJsonInput}
+                onChange={(e) => setCrmJsonInput(e.target.value)}
+                placeholder='[{"crmInvoiceId":"CRM-001","customerName":"Công ty ABC","customerTaxCode":"0312345678","preTaxAmount":10000000,"vatRateCode":"8%"}]'
+                className="w-full p-2.5 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] font-mono text-[11.5px]"
+              />
+              <button
+                type="button"
+                disabled={crmBusy || !crmJsonInput.trim()}
+                onClick={async () => {
+                  if (!transport.importCrmInvoices) return
+                  setCrmBusy(true)
+                  try {
+                    const parsed = JSON.parse(crmJsonInput) as CrmInvoicePayload | CrmInvoicePayload[]
+                    const invoices = Array.isArray(parsed) ? parsed : [parsed]
+                    const res = await transport.importCrmInvoices(workspace.id, { invoices })
+                    setCrmResult(res)
+                    onRefreshCounts()
+                    onToast(
+                      `Nạp JSON T-CRM: mới ${res.imported}, trùng ${res.skippedDuplicates}, lỗi ${res.errors.length}.`,
+                      res.errors.length > 0 ? "warn" : "ok"
+                    )
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : "JSON hóa đơn T-CRM không hợp lệ", "err")
+                  } finally {
+                    setCrmBusy(false)
+                  }
+                }}
+                className="gb"
+              >
+                <Upload size={13} />
+                <span>Nhập từ JSON T-CRM</span>
+              </button>
+            </div>
+
+            {crmResult && (
+              <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-2 text-[12px]">
+                <div className="font-semibold">
+                  Kết quả đồng bộ: <span className="text-[var(--green)]">{crmResult.imported} mới</span> ·{" "}
+                  <span className="text-[var(--amber)]">{crmResult.skippedDuplicates} trùng (đã bỏ qua)</span> ·{" "}
+                  <span className="text-[var(--rose)]">{crmResult.errors.length} lỗi</span>
+                </div>
+                {crmResult.transactions.map((t) => (
+                  <div key={t.crmInvoiceId} className="flex items-center justify-between border-t border-[var(--line)] pt-1.5 tnum">
+                    <span className="font-mono">{t.crmInvoiceId} ({t.invoiceNumber || "—"})</span>
+                    <span className={`tag ${t.status === "imported" ? "tag-ok" : "tag-warn"}`}>
+                      {t.status === "imported" ? `Đã nạp · ${formatMoney(t.totalAmount)}` : "Trùng (bỏ qua)"}
+                    </span>
+                  </div>
+                ))}
               </div>
             )}
           </div>

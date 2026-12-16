@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react"
-import { Download, CheckCircle2, Copy, Plus, Trash2, Calculator } from "lucide-react"
+import { Download, CheckCircle2, Copy, Plus, Trash2, Calculator, RotateCcw, Ban } from "lucide-react"
 import type { ArApAgingReport, FixedAssetDTO, WorkspaceDTO } from "@t-tax/core/browser"
 import { useTransport } from "../transport/client.js"
 import { formatDateVi, formatMoney } from "../utils/format.js"
@@ -187,6 +187,13 @@ export function FixedAssetsTab({ workspace, onChanged, onToast }: SubTabProps) {
   const [assets, setAssets] = useState<FixedAssetDTO[]>([])
   const [periodYm, setPeriodYm] = useState(() => new Date().toISOString().slice(0, 7))
   const [busy, setBusy] = useState(false)
+  const [disposingAsset, setDisposingAsset] = useState<FixedAssetDTO | null>(null)
+  const [disposalForm, setDisposalForm] = useState({
+    disposalDate: new Date().toISOString().slice(0, 10),
+    proceedsVnd: 0,
+    paymentAccount: "1121",
+    note: ""
+  })
   const [form, setForm] = useState({
     code: "",
     name: "",
@@ -254,6 +261,48 @@ export function FixedAssetsTab({ workspace, onChanged, onToast }: SubTabProps) {
     }
   }
 
+  const handleReverseDepreciation = async () => {
+    if (!transport.reverseDepreciationPeriod) return
+    setBusy(true)
+    try {
+      const res = await transport.reverseDepreciationPeriod(workspace.id, periodYm)
+      if (res.reversedCount === 0) {
+        onToast(`Không có bút toán khấu hao nào đã trích trong kỳ ${periodYm} để hoàn tác.`, "warn")
+      } else {
+        onToast(
+          `Đã hoàn tác khấu hao kỳ ${res.periodYm} (${res.reversedCount} tài sản · ${formatMoney(res.reversedAmountVnd)}).`,
+          "ok"
+        )
+        await load()
+        onChanged()
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi hoàn tác khấu hao", "err")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleConfirmDispose = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!disposingAsset || !transport.disposeFixedAsset) return
+    setBusy(true)
+    try {
+      const res = await transport.disposeFixedAsset(workspace.id, disposingAsset.id, disposalForm)
+      onToast(
+        `Đã thanh lý ${disposingAsset.code} (Phiếu ${res.voucherNo}) — GTCL ${formatMoney(res.netBookValueVnd)}, Thu ${formatMoney(res.proceedsVnd)}.`,
+        "ok"
+      )
+      setDisposingAsset(null)
+      await load()
+      onChanged()
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lỗi thanh lý tài sản", "err")
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="flex-1 min-h-0 flex flex-col p-4 gap-3 overflow-y-auto">
       <div className="grid grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_1.45fr] gap-3 shrink-0">
@@ -282,6 +331,16 @@ export function FixedAssetsTab({ workspace, onChanged, onToast }: SubTabProps) {
             <button type="button" disabled={busy} onClick={() => void handleRunDepreciation()} className="gb gb-p h-8">
               <Calculator size={12.5} />
               <span>Trích</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleReverseDepreciation()}
+              className="gb h-8"
+              title="Hoàn tác khấu hao kỳ đang chọn"
+            >
+              <RotateCcw size={12.5} />
+              <span>Hoàn tác</span>
             </button>
           </div>
         </div>
@@ -362,8 +421,8 @@ export function FixedAssetsTab({ workspace, onChanged, onToast }: SubTabProps) {
               <th className="py-2.5 px-3 text-right">Nguyên giá</th>
               <th className="py-2.5 px-3 text-right">Trích/tháng</th>
               <th className="py-2.5 px-3 text-right">Còn lại</th>
-              <th className="py-2.5 px-3 text-right">Kỳ trích gần nhất</th>
-              <th className="py-2.5 px-3 text-right">Xóa</th>
+              <th className="py-2.5 px-3 text-right">Kỳ trích / Trạng thái</th>
+              <th className="py-2.5 px-3 text-right">Thao tác</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--line)]">
@@ -386,6 +445,7 @@ export function FixedAssetsTab({ workspace, onChanged, onToast }: SubTabProps) {
                     <div className="font-medium">{a.name}</div>
                     <div className="text-[10.5px] text-[var(--dim)] tnum">
                       Mua {formatDateVi(a.purchaseDate)} · {a.usefulLifeMonths} tháng
+                      {a.disposalDate ? ` · Thanh lý ${formatDateVi(a.disposalDate)} (${a.disposalVoucherNo ?? ""})` : ""}
                     </div>
                   </td>
                   <td className="py-2 px-3 font-mono text-[11.5px] text-[var(--cyan)]">
@@ -394,19 +454,54 @@ export function FixedAssetsTab({ workspace, onChanged, onToast }: SubTabProps) {
                   <td className="py-2 px-3 text-right tnum">{formatMoney(a.originalCostVnd)}</td>
                   <td className="py-2 px-3 text-right tnum text-[var(--amber)]">{formatMoney(a.monthlyDepreciationVnd)}</td>
                   <td className="py-2 px-3 text-right tnum font-semibold">{formatMoney(a.remainingValueVnd)}</td>
-                  <td className="py-2 px-3 text-right tnum text-[var(--muted)]">{a.lastDepreciatedPeriod || "Chưa trích"}</td>
+                  <td className="py-2 px-3 text-right tnum text-[var(--muted)]">
+                    {a.status === "disposed" ? (
+                      <span className="tag tag-err">Đã thanh lý</span>
+                    ) : a.status === "fully_depreciated" ? (
+                      <span className="tag tag-ok">Hết KH ({a.depreciatedPeriods?.length ?? 0} kỳ)</span>
+                    ) : (
+                      <span>
+                        {a.lastDepreciatedPeriod || "Chưa trích"}
+                        {a.depreciatedPeriods && a.depreciatedPeriods.length > 0 ? ` (${a.depreciatedPeriods.length} kỳ)` : ""}
+                      </span>
+                    )}
+                  </td>
                   <td className="py-2 px-3 text-right">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await transport.deleteFixedAsset(workspace.id, a.id)
-                        await load()
-                        onToast(`Đã xóa tài sản ${a.code}.`, "ok")
-                      }}
-                      className="text-[var(--rose)] hover:opacity-80"
-                    >
-                      <Trash2 size={13.5} />
-                    </button>
+                    <div className="inline-flex items-center gap-2">
+                      {a.status !== "disposed" && (
+                        <button
+                          type="button"
+                          title="Thanh lý / nhượng bán TSCĐ (TK 711/811/214/211)"
+                          onClick={() => {
+                            setDisposingAsset(a)
+                            setDisposalForm({
+                              disposalDate: new Date().toISOString().slice(0, 10),
+                              proceedsVnd: 0,
+                              paymentAccount: "1121",
+                              note: ""
+                            })
+                          }}
+                          className="text-[var(--amber)] hover:opacity-80"
+                        >
+                          <Ban size={13.5} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await transport.deleteFixedAsset(workspace.id, a.id)
+                            await load()
+                            onToast(`Đã xóa tài sản ${a.code}.`, "ok")
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : "Không thể xóa tài sản", "err")
+                          }
+                        }}
+                        className="text-[var(--rose)] hover:opacity-80"
+                      >
+                        <Trash2 size={13.5} />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))
@@ -414,6 +509,67 @@ export function FixedAssetsTab({ workspace, onChanged, onToast }: SubTabProps) {
           </tbody>
         </table>
       </div>
+
+      {disposingAsset && (
+        <div className="fixed inset-0 z-[120] grid place-items-center bg-black/45 p-4" onClick={() => setDisposingAsset(null)}>
+          <form
+            onSubmit={handleConfirmDispose}
+            onClick={(e) => e.stopPropagation()}
+            className="glass-overlay w-full max-w-[420px] rounded-[16px] p-5 space-y-3"
+          >
+            <h3 className="text-[14.5px] font-bold">
+              Thanh lý {disposingAsset.code} — {disposingAsset.name}
+            </h3>
+            <div className="text-[11.5px] text-[var(--muted)] tnum">
+              Nguyên giá: {formatMoney(disposingAsset.originalCostVnd)} · Hao mòn: {formatMoney(disposingAsset.accumulatedDepreciationVnd)} · GTCL:{" "}
+              <strong>{formatMoney(disposingAsset.remainingValueVnd)}</strong>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-[11px] text-[var(--muted)] mb-1">Ngày thanh lý</label>
+                <input
+                  type="date"
+                  value={disposalForm.disposalDate}
+                  onChange={(e) => setDisposalForm({ ...disposalForm, disposalDate: e.target.value })}
+                  className="w-full h-9 px-2.5 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] text-[12px] tnum"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[var(--muted)] mb-1">TK nhận tiền</label>
+                <input
+                  value={disposalForm.paymentAccount}
+                  onChange={(e) => setDisposalForm({ ...disposalForm, paymentAccount: e.target.value })}
+                  className="w-full h-9 px-2.5 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] font-mono text-[12px]"
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="block text-[11px] text-[var(--muted)] mb-1">Giá thu thanh lý / nhượng bán (TK 711)</label>
+                <MoneyInput
+                  value={disposalForm.proceedsVnd}
+                  onChange={(v) => setDisposalForm({ ...disposalForm, proceedsVnd: v })}
+                  className="w-full h-9 px-2.5 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] text-[12px] tnum"
+                />
+              </div>
+              <div className="col-span-2">
+                <input
+                  placeholder="Ghi chú biên bản thanh lý..."
+                  value={disposalForm.note}
+                  onChange={(e) => setDisposalForm({ ...disposalForm, note: e.target.value })}
+                  className="w-full h-9 px-2.5 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] text-[12px]"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setDisposingAsset(null)} className="gb">
+                Hủy
+              </button>
+              <button type="submit" disabled={busy} className="pb">
+                Xác nhận thanh lý (TK 711/811/214/211)
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   )
 }

@@ -1,4 +1,5 @@
 import { app, BrowserWindow, nativeTheme, screen, systemPreferences } from "electron"
+import { execFileSync } from "node:child_process"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -48,26 +49,41 @@ function saveWindowBounds(win: BrowserWindow) {
   }
 }
 
-function readReduceTransparency(): boolean {
+/**
+ * Reads macOS Accessibility Reduce Transparency from the authoritative `com.apple.universalaccess` domain
+ * (instead of the app's own NSUserDefaults domain which does not contain this key).
+ */
+export function readReduceTransparency(): boolean {
   try {
+    const themeFlag = (nativeTheme as unknown as { prefersReducedTransparency?: boolean }).prefersReducedTransparency
+    if (typeof themeFlag === "boolean") return themeFlag
     if (process.platform === "darwin") {
-      // Electron systemPreferences exposes accessibilityDisplayShouldReduceTransparency on newer/supported hosts or via user defaults
-      const fn = (systemPreferences as unknown as { getUserDefault?: (k: string, t: string) => unknown }).getUserDefault
-      if (typeof fn === "function") {
-        // Fallback check on macOS Accessibility universalaccess plist
-        return Boolean(fn.call(systemPreferences, "reduceTransparency", "boolean"))
-      }
+      const sysProp = (systemPreferences as unknown as { accessibilityDisplayShouldReduceTransparency?: boolean })
+        .accessibilityDisplayShouldReduceTransparency
+      if (typeof sysProp === "boolean") return sysProp
+      const out = execFileSync("/usr/bin/defaults", ["read", "com.apple.universalaccess", "reduceTransparency"], {
+        encoding: "utf8",
+        timeout: 1000,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim()
+      return out === "1" || out.toLowerCase() === "true"
     }
   } catch {
-    // ignore
+    // Key absent in com.apple.universalaccess means Reduce Transparency is disabled (default false).
   }
   return false
 }
 
-export function createMainWindow(preloadPath: string, rendererUrlOrFile: { url?: string; file?: string }): BrowserWindow {
+export function createMainWindow(
+  preloadPath: string,
+  rendererUrlOrFile: { url?: string; file?: string },
+  options: { allowDevTools?: boolean } = {}
+): BrowserWindow {
   const isMac = process.platform === "darwin"
   const isWin = process.platform === "win32"
   const saved = loadSavedBounds()
+  const initialReduceTransparency = readReduceTransparency()
+  const solidBgForCurrentTheme = () => (nativeTheme.shouldUseDarkColors ? "#0D0E15" : "#F6F7FB")
 
   const win = new BrowserWindow({
     width: saved.width,
@@ -78,10 +94,10 @@ export function createMainWindow(preloadPath: string, rendererUrlOrFile: { url?:
     show: false,
     ...(isMac
       ? {
-          backgroundColor: "#00000000",
+          backgroundColor: initialReduceTransparency ? solidBgForCurrentTheme() : "#00000000",
           titleBarStyle: "hiddenInset" as const,
           trafficLightPosition: { x: 16, y: 18 },
-          vibrancy: "under-window" as const,
+          vibrancy: initialReduceTransparency ? undefined : ("under-window" as const),
           visualEffectState: "followWindow" as const
         }
       : isWin
@@ -98,7 +114,8 @@ export function createMainWindow(preloadPath: string, rendererUrlOrFile: { url?:
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
-      webSecurity: true
+      webSecurity: true,
+      devTools: options.allowDevTools !== false
     }
   })
 
@@ -108,13 +125,27 @@ export function createMainWindow(preloadPath: string, rendererUrlOrFile: { url?:
     win.loadFile(rendererUrlOrFile.file)
   }
 
+  const notifyTheme = () => {
+    if (win.isDestroyed()) return
+    const reduceTransparency = readReduceTransparency()
+    if (isMac) {
+      try {
+        win.setVibrancy(reduceTransparency ? null : "under-window")
+        win.setBackgroundColor(reduceTransparency ? solidBgForCurrentTheme() : "#00000000")
+      } catch {
+        // ignore if unsupported
+      }
+    }
+    win.webContents.send("ttax:theme-changed", {
+      shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
+      reduceTransparency
+    })
+  }
+
   win.once("ready-to-show", () => {
     if (saved.isMaximized) win.maximize()
     win.show()
-    win.webContents.send("ttax:theme-changed", {
-      shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
-      reduceTransparency: readReduceTransparency()
-    })
+    notifyTheme()
   })
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
@@ -127,20 +158,48 @@ export function createMainWindow(preloadPath: string, rendererUrlOrFile: { url?:
   win.on("maximize", scheduleSave)
   win.on("unmaximize", scheduleSave)
 
-  const notifyTheme = () => {
-    if (!win.isDestroyed()) {
-      win.webContents.send("ttax:theme-changed", {
-        shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
-        reduceTransparency: readReduceTransparency()
-      })
+  nativeTheme.on("updated", notifyTheme)
+  let reduceSubId: number | null = null
+  let workspaceReduceSubId: number | null = null
+  if (isMac && typeof systemPreferences.subscribeNotification === "function") {
+    try {
+      reduceSubId = systemPreferences.subscribeNotification(
+        "com.apple.universalaccess.reduceTransparencyDidChange",
+        notifyTheme
+      )
+    } catch {
+      reduceSubId = null
+    }
+  }
+  if (isMac && typeof systemPreferences.subscribeWorkspaceNotification === "function") {
+    try {
+      workspaceReduceSubId = systemPreferences.subscribeWorkspaceNotification(
+        "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
+        notifyTheme
+      )
+    } catch {
+      workspaceReduceSubId = null
     }
   }
 
-  nativeTheme.on("updated", notifyTheme)
   win.on("closed", () => {
     if (saveTimer) clearTimeout(saveTimer)
     saveWindowBounds(win)
     nativeTheme.off("updated", notifyTheme)
+    if (reduceSubId !== null && typeof systemPreferences.unsubscribeNotification === "function") {
+      try {
+        systemPreferences.unsubscribeNotification(reduceSubId)
+      } catch {
+        // ignore
+      }
+    }
+    if (workspaceReduceSubId !== null && typeof systemPreferences.unsubscribeWorkspaceNotification === "function") {
+      try {
+        systemPreferences.unsubscribeWorkspaceNotification(workspaceReduceSubId)
+      } catch {
+        // ignore
+      }
+    }
   })
 
   return win

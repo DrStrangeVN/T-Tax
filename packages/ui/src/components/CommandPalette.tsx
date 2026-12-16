@@ -34,7 +34,9 @@ interface CommandPaletteProps {
   onOpenCounterparty?: (taxCode: string) => void
   onCreateTransaction?: () => void
   onCreateJournalVoucher?: () => void
-  onOpenAccountingTab?: (tab: "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "bank" | "aging" | "assets") => void
+  onOpenAccountingTab?: (
+    tab: "journal" | "trial_balance" | "statements" | "vat" | "cit" | "hkd" | "pit" | "inventory" | "bank" | "aging" | "assets"
+  ) => void
   onOpenCopilotTab?: (tab: "chat" | "audit" | "forecast" | "mcp") => void
   workspaceId: string
   workspaces: WorkspaceDTO[]

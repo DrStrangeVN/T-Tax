@@ -12,8 +12,14 @@ import {
   computeCitDeclaration03,
   computeFinancialStatements,
   computeHkdDeclaration01Cnkd,
+  computeMonthlyPit,
+  computePitDeclaration05,
   computeVatDeclaration01,
   convertAmount,
+  fetchCrmInvoicesFromLocalhost,
+  normalizeCrmInvoicePayload,
+  replayInventoryMovements,
+  renderHtkk05TncnXml,
   exportAccountLedgerExcelBuffer,
   exportArApAgingExcelBuffer,
   exportBankReconciliationExcelBuffer,
@@ -69,9 +75,19 @@ import {
   type CashflowAnalytics,
   type CitDeclaration03Report,
   type CopilotAttachmentInput,
+  type CrmInvoiceImportResult,
+  type CrmInvoicePayload,
   type GdtInvoiceSummary,
   type GdtReconciliationReport,
   type HkdDeclaration01CnkdReport,
+  type InventoryCostingMethod,
+  type InventoryItemDTO,
+  type InventoryMovementDTO,
+  type InventoryStockCardReport,
+  type PitContractType,
+  type PitDeclaration05Report,
+  type PitEmployeeDTO,
+  type PitPayrollEntryDTO,
   type CopilotExtractedBillDraft,
   type CopilotExternalToolDef,
   type DocumentAnalysisOutcome,
@@ -136,6 +152,16 @@ export class TTaxService {
       workspaceId: string
       inputs: Array<{ filename: string; mimetype?: string; buffer: Buffer }>
     }
+  >()
+  private readonly crmInflight = new Map<
+    string,
+    Promise<{
+      crmInvoiceId: string
+      transactionId: string
+      invoiceNumber?: string | null
+      totalAmount: number
+      status: "imported" | "duplicate"
+    }>
   >()
 
   constructor(
@@ -1612,6 +1638,8 @@ export class TTaxService {
       paymentMethod?: string
       paymentStatus?: "paid" | "unpaid" | "partial"
       note?: string
+      items?: LineItemDTO[]
+      extra?: Record<string, unknown>
     }
   ) {
     const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
@@ -1666,6 +1694,8 @@ export class TTaxService {
           vatRateCode: input.vatRateCode ?? null,
           invoiceSymbol: input.invoiceSymbol ?? null,
           invoiceNumber: input.invoiceNumber ?? null,
+          itemsJson: input.items ? JSON.stringify(input.items) : "[]",
+          extraJson: input.extra ? JSON.stringify(input.extra) : null,
           categoryCode: input.categoryCode ?? "other",
           projectCode: input.projectCode ?? "general",
           issuedAt,
@@ -2762,7 +2792,8 @@ export class TTaxService {
         paymentMethod: schema.transactions.paymentMethod,
         invoiceNumber: schema.transactions.invoiceNumber,
         merchant: schema.transactions.merchant,
-        name: schema.transactions.name
+        name: schema.transactions.name,
+        itemsJson: schema.transactions.itemsJson
       })
       .from(schema.transactions)
       .where(and(...conds))
@@ -2833,8 +2864,13 @@ export class TTaxService {
 
     let citRatePct = opts.citRatePct
     if (citRatePct === undefined) {
-      const saved = Number(settingsMap.cit_rate_pct ?? 20)
-      citRatePct = Number.isFinite(saved) && saved > 0 ? saved : 20
+      if (settingsMap.cit_rate_pct !== undefined && settingsMap.cit_rate_pct !== "") {
+        const saved = Number(settingsMap.cit_rate_pct)
+        if (Number.isFinite(saved) && saved > 0 && saved <= 50) {
+          citRatePct = saved
+        }
+      }
+      // Leave undefined when not explicitly configured so computeCitDeclaration03 auto-applies Law 67/2025 SME tier (15%/17%/20%).
     } else if (shouldPersist && Number.isFinite(citRatePct) && citRatePct > 0 && citRatePct <= 50) {
       this.setSetting(workspaceId, "cit_rate_pct", String(citRatePct), "Thuế suất TNDN áp dụng (%)")
     }
@@ -3098,7 +3134,7 @@ export class TTaxService {
           ? `T${String(periodNumber).padStart(2, "0")}/${refYear}`
           : `Q${periodNumber}/${refYear}`
 
-    // Compute YTD revenue across the calendar year to evaluate 500M exempt & 1B POS thresholds accurately
+    // Compute YTD revenue across the calendar year and prior-period YTD revenue before opts.dateFrom
     const ytdRow = this.sqlite
       .prepare(
         `SELECT COALESCE(SUM(COALESCE(converted_total_vnd, total_amount)), 0) AS ytdRev
@@ -3107,6 +3143,18 @@ export class TTaxService {
       )
       .get(workspaceId, `${refYear}-01-01`, `${refYear}-12-31`) as { ytdRev?: number } | undefined
     const ytdRevenueVnd = Math.round(Number(ytdRow?.ytdRev ?? 0))
+
+    let ytdPriorRevenueVnd = 0
+    if (opts.dateFrom && opts.dateFrom > `${refYear}-01-01`) {
+      const priorRow = this.sqlite
+        .prepare(
+          `SELECT COALESCE(SUM(COALESCE(converted_total_vnd, total_amount)), 0) AS priorRev
+           FROM transactions
+           WHERE workspace_id = ? AND direction = 'output' AND issued_at >= ? AND issued_at < ?`
+        )
+        .get(workspaceId, `${refYear}-01-01`, opts.dateFrom) as { priorRev?: number } | undefined
+      ytdPriorRevenueVnd = Math.round(Number(priorRow?.priorRev ?? 0))
+    }
 
     // Map per-transaction S1-DT-* postings so explicit multi-sector lines are preserved without dropping non-S1-posted transactions (e.g. after regime switch)
     const txSectorRows = this.sqlite
@@ -3173,7 +3221,32 @@ export class TTaxService {
         sectorCode: accToSector.get(m.acc) ?? primarySector
       }))
     ]
-    const manualS1Total = manualS1Rows.reduce((s, r) => s + Math.round(Number(r.amt ?? 0)), 0)
+    const manualS1YtdRow = this.sqlite
+      .prepare(
+        `SELECT COALESCE(SUM(jl.amount_vnd), 0) AS total
+         FROM journal_lines jl
+         JOIN journal_entries je ON jl.entry_id = je.id
+         WHERE je.workspace_id = ? AND je.transaction_id IS NULL
+           AND jl.credit_account IN ('S1-DT-PP', 'S1-DT-DV', 'S1-DT-SX', 'S1-DT-KHAC')
+           AND je.voucher_date >= ? AND je.voucher_date <= ?`
+      )
+      .get(workspaceId, `${refYear}-01-01`, `${refYear}-12-31`) as { total?: number } | undefined
+    const manualS1YtdTotal = Math.round(Number(manualS1YtdRow?.total ?? 0))
+
+    let manualS1PriorTotal = 0
+    if (opts.dateFrom && opts.dateFrom > `${refYear}-01-01`) {
+      const manualPriorRow = this.sqlite
+        .prepare(
+          `SELECT COALESCE(SUM(jl.amount_vnd), 0) AS total
+           FROM journal_lines jl
+           JOIN journal_entries je ON jl.entry_id = je.id
+           WHERE je.workspace_id = ? AND je.transaction_id IS NULL
+             AND jl.credit_account IN ('S1-DT-PP', 'S1-DT-DV', 'S1-DT-SX', 'S1-DT-KHAC')
+             AND je.voucher_date >= ? AND je.voucher_date < ?`
+        )
+        .get(workspaceId, `${refYear}-01-01`, opts.dateFrom) as { total?: number } | undefined
+      manualS1PriorTotal = Math.round(Number(manualPriorRow?.total ?? 0))
+    }
 
     return computeHkdDeclaration01Cnkd({
       workspaceName: ws.name,
@@ -3184,7 +3257,8 @@ export class TTaxService {
       periodNumber,
       primarySector,
       transactions: enrichedTxs,
-      ytdRevenueVnd: ytdRevenueVnd + manualS1Total,
+      ytdRevenueVnd: ytdRevenueVnd + manualS1YtdTotal,
+      ytdPriorRevenueVnd: ytdPriorRevenueVnd + manualS1PriorTotal,
       annualExemptThresholdVnd: exemptThreshold
     })
   }
@@ -4740,7 +4814,10 @@ export class TTaxService {
     return { updatedCount }
   }
 
-  private mapFixedAssetRow(r: typeof schema.fixedAssets.$inferSelect): FixedAssetDTO {
+  private mapFixedAssetRow(
+    r: typeof schema.fixedAssets.$inferSelect,
+    depreciatedPeriods: string[] = []
+  ): FixedAssetDTO {
     const depreciable = Math.max(0, r.originalCostVnd - r.residualValueVnd)
     const monthly = r.usefulLifeMonths > 0 ? Math.round(depreciable / r.usefulLifeMonths) : 0
     const remaining = Math.max(0, r.originalCostVnd - r.accumulatedDepreciationVnd)
@@ -4763,19 +4840,42 @@ export class TTaxService {
       department: r.department,
       status: r.status as FixedAssetDTO["status"],
       lastDepreciatedPeriod: r.lastDepreciatedPeriod,
+      depreciatedPeriods,
+      disposalDate: r.disposalDate ?? null,
+      disposalProceedsVnd: r.disposalProceedsVnd ?? null,
+      disposalVoucherNo: r.disposalVoucherNo ?? null,
       sourceTransactionId: r.sourceTransactionId,
       createdAt: r.createdAt
     }
   }
 
   listFixedAssets(workspaceId: string): FixedAssetDTO[] {
+    const runRows = this.db
+      .select({
+        assetId: schema.fixedAssetDepreciationRuns.assetId,
+        periodYm: schema.fixedAssetDepreciationRuns.periodYm
+      })
+      .from(schema.fixedAssetDepreciationRuns)
+      .where(eq(schema.fixedAssetDepreciationRuns.workspaceId, workspaceId))
+      .orderBy(asc(schema.fixedAssetDepreciationRuns.periodYm))
+      .all()
+    const periodsByAsset = new Map<string, string[]>()
+    for (const run of runRows) {
+      const list = periodsByAsset.get(run.assetId) ?? []
+      list.push(run.periodYm)
+      periodsByAsset.set(run.assetId, list)
+    }
+
     return this.db
       .select()
       .from(schema.fixedAssets)
       .where(eq(schema.fixedAssets.workspaceId, workspaceId))
       .orderBy(desc(schema.fixedAssets.purchaseDate), asc(schema.fixedAssets.code))
       .all()
-      .map((r) => this.mapFixedAssetRow(r))
+      .map((r) => {
+        const periods = periodsByAsset.get(r.id) ?? (r.lastDepreciatedPeriod ? [r.lastDepreciatedPeriod] : [])
+        return this.mapFixedAssetRow(r, periods)
+      })
   }
 
   createFixedAsset(
@@ -4805,8 +4905,9 @@ export class TTaxService {
     const isCcdc = input.assetType === "ccdc"
     const id = randomUUID()
     const code = input.code?.trim() || `${isCcdc ? "CCDC" : "TSCD"}-${id.slice(0, 6).toUpperCase()}`
+    const residual = Math.max(0, Math.min(cost, Math.round(Number(input.residualValueVnd) || 0)))
     const accDep = Math.max(0, Math.min(cost, Math.round(Number(input.accumulatedDepreciationVnd) || 0)))
-    const status = accDep >= cost ? "fully_depreciated" : "active"
+    const status = accDep >= Math.max(0, cost - residual) ? "fully_depreciated" : "active"
 
     this.db
       .insert(schema.fixedAssets)
@@ -4818,7 +4919,7 @@ export class TTaxService {
         assetType: input.assetType,
         purchaseDate: input.purchaseDate || new Date().toISOString().slice(0, 10),
         originalCostVnd: cost,
-        residualValueVnd: Math.max(0, Math.round(Number(input.residualValueVnd) || 0)),
+        residualValueVnd: residual,
         usefulLifeMonths: life,
         accumulatedDepreciationVnd: accDep,
         assetAccount: input.assetAccount?.trim() || (isCcdc ? "242" : "211"),
@@ -4839,7 +4940,14 @@ export class TTaxService {
     const asset = this.db.select().from(schema.fixedAssets).where(and(eq(schema.fixedAssets.id, id), eq(schema.fixedAssets.workspaceId, workspaceId))).get()
     if (!asset) return false
     this.assertNotLocked(ws?.lockDate, asset.purchaseDate)
-    if (asset.lastDepreciatedPeriod) throw new Error("Tài sản đã trích khấu hao; cần xử lý bút toán trước khi xóa.")
+    const existingRun = this.db
+      .select({ id: schema.fixedAssetDepreciationRuns.id })
+      .from(schema.fixedAssetDepreciationRuns)
+      .where(and(eq(schema.fixedAssetDepreciationRuns.assetId, id), eq(schema.fixedAssetDepreciationRuns.workspaceId, workspaceId)))
+      .get()
+    if (asset.lastDepreciatedPeriod || existingRun || asset.status === "disposed") {
+      throw new Error("Tài sản đã trích khấu hao hoặc đã thanh lý; hãy hoàn tác kỳ khấu hao trước khi xóa.")
+    }
     this.db
       .delete(schema.fixedAssets)
       .where(and(eq(schema.fixedAssets.id, id), eq(schema.fixedAssets.workspaceId, workspaceId)))
@@ -4858,38 +4966,78 @@ export class TTaxService {
     if (!ws) throw new Error("Workspace không tồn tại.")
 
     const [yStr, mStr] = periodYm.split("-")
-    const lastDay = new Date(Number(yStr), Number(mStr), 0).getDate()
-    const voucherDate = `${periodYm}-${String(lastDay).padStart(2, "0")}`
+    const daysInMonth = new Date(Number(yStr), Number(mStr), 0).getDate()
+    const voucherDate = `${periodYm}-${String(daysInMonth).padStart(2, "0")}`
     this.assertNotLocked(ws.lockDate, voucherDate)
 
-    const assets = this.listFixedAssets(workspaceId).filter(
-      (a) =>
-        a.status === "active" &&
-        a.remainingValueVnd > a.residualValueVnd &&
-        a.purchaseDate.slice(0, 7) <= periodYm &&
-        (!a.lastDepreciatedPeriod || a.lastDepreciatedPeriod < periodYm)
-    )
+    // Track depreciation runs per (asset_id, period_ym) so skipped prior months can be backfilled accurately!
+    const existingPeriodRuns = this.db
+      .select({ assetId: schema.fixedAssetDepreciationRuns.assetId })
+      .from(schema.fixedAssetDepreciationRuns)
+      .where(and(eq(schema.fixedAssetDepreciationRuns.workspaceId, workspaceId), eq(schema.fixedAssetDepreciationRuns.periodYm, periodYm)))
+      .all()
+    const postedAssetIdsThisPeriod = new Set(existingPeriodRuns.map((r) => r.assetId))
+
+    const allRunRows = this.db
+      .select({
+        assetId: schema.fixedAssetDepreciationRuns.assetId,
+        periodYm: schema.fixedAssetDepreciationRuns.periodYm
+      })
+      .from(schema.fixedAssetDepreciationRuns)
+      .where(eq(schema.fixedAssetDepreciationRuns.workspaceId, workspaceId))
+      .all()
+    const assetHasAnyRunTableRow = new Set(allRunRows.map((r) => r.assetId))
+
+    const assets = this.listFixedAssets(workspaceId).filter((a) => {
+      if (a.status !== "active") return false
+      if (a.remainingValueVnd <= a.residualValueVnd) return false
+      if (a.purchaseDate.slice(0, 7) > periodYm) return false
+      if (postedAssetIdsThisPeriod.has(a.id)) return false
+      // Legacy fallback: if asset had no run-table rows yet and already matched exact lastDepreciatedPeriod
+      if (!assetHasAnyRunTableRow.has(a.id) && a.lastDepreciatedPeriod === periodYm) return false
+      return true
+    })
     if (assets.length === 0) {
       return { postedCount: 0, totalAmountVnd: 0 }
     }
 
     const lines: Array<{ debitAccount: string; creditAccount: string; amountVnd: number; description: string }> = []
-    const updates: Array<{ id: string; nextAcc: number; nextStatus: string }> = []
+    const updates: Array<{
+      id: string
+      depAmt: number
+      nextAcc: number
+      nextStatus: string
+      nextLastPeriod: string
+      proratedDays: number
+    }> = []
     let totalAmountVnd = 0
 
     for (const a of assets) {
       const maxDep = Math.max(0, a.originalCostVnd - a.residualValueVnd - a.accumulatedDepreciationVnd)
-      const depAmt = Math.min(a.monthlyDepreciationVnd, maxDep)
+      // TT 45/2013/TT-BTC Art. 9 mid-month pro-rata when acquired during the exact periodYm
+      let proratedDays = daysInMonth
+      let targetMonthlyDep = a.monthlyDepreciationVnd
+      if (a.purchaseDate.slice(0, 7) === periodYm) {
+        const purchaseDay = Math.max(1, Math.min(daysInMonth, Number(a.purchaseDate.slice(8, 10)) || 1))
+        proratedDays = daysInMonth - purchaseDay + 1
+        if (proratedDays < daysInMonth) {
+          targetMonthlyDep = Math.round((a.monthlyDepreciationVnd * proratedDays) / daysInMonth)
+        }
+      }
+      const depAmt = Math.min(targetMonthlyDep, maxDep)
       if (depAmt <= 0) continue
       const nextAcc = a.accumulatedDepreciationVnd + depAmt
       const nextStatus = nextAcc >= a.originalCostVnd - a.residualValueVnd ? "fully_depreciated" : "active"
+      const nextLastPeriod =
+        !a.lastDepreciatedPeriod || periodYm > a.lastDepreciatedPeriod ? periodYm : a.lastDepreciatedPeriod
+      const proRataLabel = proratedDays < daysInMonth ? ` — tỷ lệ ${proratedDays}/${daysInMonth} ngày TT 45` : ""
       lines.push({
         debitAccount: a.expenseAccount,
         creditAccount: a.depreciationAccount,
         amountVnd: depAmt,
-        description: `${a.assetType === "ccdc" ? "Phân bổ CCDC" : "Khấu hao TSCĐ"} ${a.code} — ${a.name} (kỳ ${periodYm})`
+        description: `${a.assetType === "ccdc" ? "Phân bổ CCDC" : "Khấu hao TSCĐ"} ${a.code} — ${a.name} (kỳ ${periodYm}${proRataLabel})`
       })
-      updates.push({ id: a.id, nextAcc, nextStatus })
+      updates.push({ id: a.id, depAmt, nextAcc, nextStatus, nextLastPeriod, proratedDays })
       totalAmountVnd += depAmt
     }
 
@@ -4929,11 +5077,26 @@ export class TTaxService {
 
       for (const u of updates) {
         trx
+          .insert(schema.fixedAssetDepreciationRuns)
+          .values({
+            id: randomUUID(),
+            workspaceId,
+            assetId: u.id,
+            periodYm,
+            amountVnd: u.depAmt,
+            proratedDays: u.proratedDays,
+            daysInMonth,
+            journalEntryId: entryId,
+            voucherNo
+          })
+          .run()
+
+        trx
           .update(schema.fixedAssets)
           .set({
             accumulatedDepreciationVnd: u.nextAcc,
             status: u.nextStatus,
-            lastDepreciatedPeriod: periodYm
+            lastDepreciatedPeriod: u.nextLastPeriod
           })
           .where(eq(schema.fixedAssets.id, u.id))
           .run()
@@ -4941,6 +5104,1209 @@ export class TTaxService {
     })
 
     return { postedCount: updates.length, totalAmountVnd, voucherNo }
+  }
+
+  reverseDepreciationPeriod(
+    workspaceId: string,
+    periodYm: string
+  ): { reversedCount: number; reversedAmountVnd: number; periodYm: string } {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodYm)) {
+      throw new Error("Kỳ hoàn tác khấu hao phải theo định dạng YYYY-MM.")
+    }
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const [yStr, mStr] = periodYm.split("-")
+    const daysInMonth = new Date(Number(yStr), Number(mStr), 0).getDate()
+    this.assertNotLocked(ws.lockDate, `${periodYm}-${String(daysInMonth).padStart(2, "0")}`)
+
+    const runs = this.db
+      .select()
+      .from(schema.fixedAssetDepreciationRuns)
+      .where(and(eq(schema.fixedAssetDepreciationRuns.workspaceId, workspaceId), eq(schema.fixedAssetDepreciationRuns.periodYm, periodYm)))
+      .all()
+    if (runs.length === 0) {
+      return { reversedCount: 0, reversedAmountVnd: 0, periodYm }
+    }
+
+    const journalEntryIds = [...new Set(runs.map((r) => r.journalEntryId).filter((id): id is string => Boolean(id)))]
+    const reversedAmountVnd = runs.reduce((s, r) => s + r.amountVnd, 0)
+
+    this.db.transaction((trx) => {
+      for (const run of runs) {
+        const asset = trx
+          .select()
+          .from(schema.fixedAssets)
+          .where(and(eq(schema.fixedAssets.id, run.assetId), eq(schema.fixedAssets.workspaceId, workspaceId)))
+          .get()
+        if (asset && asset.status === "disposed") {
+          throw new Error(`Không thể hoàn tác khấu hao kỳ ${periodYm} vì tài sản ${asset.code} đã thanh lý.`)
+        }
+      }
+
+      trx
+        .delete(schema.fixedAssetDepreciationRuns)
+        .where(and(eq(schema.fixedAssetDepreciationRuns.workspaceId, workspaceId), eq(schema.fixedAssetDepreciationRuns.periodYm, periodYm)))
+        .run()
+
+      if (journalEntryIds.length > 0) {
+        trx
+          .delete(schema.journalEntries)
+          .where(and(eq(schema.journalEntries.workspaceId, workspaceId), inArray(schema.journalEntries.id, journalEntryIds)))
+          .run()
+      }
+
+      for (const run of runs) {
+        const asset = trx
+          .select()
+          .from(schema.fixedAssets)
+          .where(and(eq(schema.fixedAssets.id, run.assetId), eq(schema.fixedAssets.workspaceId, workspaceId)))
+          .get()
+        if (!asset) continue
+        const nextAcc = Math.max(0, asset.accumulatedDepreciationVnd - run.amountVnd)
+        const remainingRuns = trx
+          .select({ periodYm: schema.fixedAssetDepreciationRuns.periodYm })
+          .from(schema.fixedAssetDepreciationRuns)
+          .where(and(eq(schema.fixedAssetDepreciationRuns.assetId, run.assetId), eq(schema.fixedAssetDepreciationRuns.workspaceId, workspaceId)))
+          .orderBy(desc(schema.fixedAssetDepreciationRuns.periodYm))
+          .all()
+        const nextLast = remainingRuns[0]?.periodYm ?? null
+        const nextStatus = nextAcc >= asset.originalCostVnd - asset.residualValueVnd ? "fully_depreciated" : "active"
+        trx
+          .update(schema.fixedAssets)
+          .set({
+            accumulatedDepreciationVnd: nextAcc,
+            status: nextStatus,
+            lastDepreciatedPeriod: nextLast
+          })
+          .where(eq(schema.fixedAssets.id, asset.id))
+          .run()
+      }
+    })
+
+    return { reversedCount: runs.length, reversedAmountVnd, periodYm }
+  }
+
+  disposeFixedAsset(
+    workspaceId: string,
+    assetId: string,
+    input: {
+      disposalDate: string
+      proceedsVnd?: number
+      paymentAccount?: string
+      note?: string
+    }
+  ): {
+    asset: FixedAssetDTO
+    voucherNo: string
+    entryId: string
+    netBookValueVnd: number
+    proceedsVnd: number
+    gainLossVnd: number
+  } {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const disposalDate = input.disposalDate?.trim() || new Date().toISOString().slice(0, 10)
+    this.assertNotLocked(ws.lockDate, disposalDate)
+
+    const row = this.db
+      .select()
+      .from(schema.fixedAssets)
+      .where(and(eq(schema.fixedAssets.id, assetId), eq(schema.fixedAssets.workspaceId, workspaceId)))
+      .get()
+    if (!row) throw new Error("Không tìm thấy tài sản để thanh lý.")
+    if (row.status === "disposed") throw new Error(`Tài sản ${row.code} đã được thanh lý trước đó.`)
+
+    const proceedsVnd = Math.max(0, Math.round(Number(input.proceedsVnd) || 0))
+    const payAcc = input.paymentAccount?.trim() || "1121"
+    const accDep = Math.max(0, row.accumulatedDepreciationVnd)
+    const netBookValueVnd = Math.max(0, row.originalCostVnd - accDep)
+    const gainLossVnd = proceedsVnd - netBookValueVnd
+
+    const lines: Array<{ debitAccount: string; creditAccount: string; amountVnd: number; description: string }> = []
+    if (row.assetType === "ccdc") {
+      if (netBookValueVnd > 0) {
+        lines.push({
+          debitAccount: "811",
+          creditAccount: row.assetAccount || "242",
+          amountVnd: netBookValueVnd,
+          description: `Thanh lý / ghi giảm giá trị còn lại CCDC ${row.code} — ${row.name}`
+        })
+      }
+    } else {
+      if (accDep > 0) {
+        lines.push({
+          debitAccount: row.depreciationAccount || "214",
+          creditAccount: row.assetAccount || "211",
+          amountVnd: accDep,
+          description: `Ghi giảm hao mòn lũy kế khi thanh lý TSCĐ ${row.code} — ${row.name}`
+        })
+      }
+      if (netBookValueVnd > 0) {
+        lines.push({
+          debitAccount: "811",
+          creditAccount: row.assetAccount || "211",
+          amountVnd: netBookValueVnd,
+          description: `Ghi nhận giá trị còn lại vào chi phí khác (TK 811) thanh lý TSCĐ ${row.code}`
+        })
+      }
+    }
+    if (proceedsVnd > 0) {
+      lines.push({
+        debitAccount: payAcc,
+        creditAccount: "711",
+        amountVnd: proceedsVnd,
+        description: `Thu nhập khác từ thanh lý / nhượng bán ${row.code} — ${row.name}`
+      })
+    }
+
+    const voucherNo = `TL-${disposalDate.replace(/-/g, "").slice(0, 6)}-${randomUUID().slice(0, 4).toUpperCase()}`
+    const entryId = lines.length > 0 ? randomUUID() : ""
+
+    this.db.transaction((trx) => {
+      if (lines.length > 0) {
+        trx
+          .insert(schema.journalEntries)
+          .values({
+            id: entryId,
+            workspaceId,
+            transactionId: null,
+            voucherNo,
+            voucherDate: disposalDate,
+            description: input.note?.trim() || `Thanh lý / nhượng bán tài sản ${row.code} — ${row.name}`,
+            status: "posted",
+            postedBy: "asset_disposal"
+          })
+          .run()
+        for (const ln of lines) {
+          trx
+            .insert(schema.journalLines)
+            .values({
+              id: randomUUID(),
+              entryId,
+              debitAccount: ln.debitAccount,
+              creditAccount: ln.creditAccount,
+              amountVnd: ln.amountVnd,
+              description: ln.description
+            })
+            .run()
+        }
+      }
+
+      trx
+        .update(schema.fixedAssets)
+        .set({
+          status: "disposed",
+          disposalDate,
+          disposalProceedsVnd: proceedsVnd,
+          disposalVoucherNo: voucherNo
+        })
+        .where(eq(schema.fixedAssets.id, assetId))
+        .run()
+    })
+
+    const updated = this.listFixedAssets(workspaceId).find((a) => a.id === assetId)!
+    return { asset: updated, voucherNo, entryId, netBookValueVnd, proceedsVnd, gainLossVnd }
+  }
+
+  // ============================================================================
+  // PIT Module (05/KK-TNCN & 05/QTT-TNCN)
+  // ============================================================================
+
+  listPitEmployees(workspaceId: string): PitEmployeeDTO[] {
+    return this.db
+      .select()
+      .from(schema.pitEmployees)
+      .where(eq(schema.pitEmployees.workspaceId, workspaceId))
+      .orderBy(asc(schema.pitEmployees.code))
+      .all()
+      .map((e) => ({
+        id: e.id,
+        workspaceId: e.workspaceId,
+        code: e.code,
+        fullName: e.fullName,
+        taxCode: e.taxCode,
+        citizenId: e.citizenId,
+        contractType: (e.contractType as PitContractType) || "labor_contract",
+        dependentCount: e.dependentCount,
+        baseSalaryVnd: e.baseSalaryVnd,
+        active: Boolean(e.active),
+        createdAt: e.createdAt
+      }))
+  }
+
+  upsertPitEmployee(
+    workspaceId: string,
+    input: {
+      id?: string
+      code?: string
+      fullName: string
+      taxCode?: string
+      citizenId?: string
+      contractType?: PitContractType
+      dependentCount?: number
+      baseSalaryVnd?: number
+      active?: boolean
+    }
+  ): PitEmployeeDTO {
+    if (!input.fullName?.trim()) throw new Error("Họ tên nhân viên không được để trống.")
+    const contractType: PitContractType =
+      input.contractType === "non_contract" || input.contractType === "non_resident"
+        ? input.contractType
+        : "labor_contract"
+    const dependentCount = Math.max(0, Math.floor(Number(input.dependentCount) || 0))
+    const baseSalaryVnd = Math.max(0, Math.round(Number(input.baseSalaryVnd) || 0))
+
+    if (input.id) {
+      const existing = this.db
+        .select()
+        .from(schema.pitEmployees)
+        .where(and(eq(schema.pitEmployees.id, input.id), eq(schema.pitEmployees.workspaceId, workspaceId)))
+        .get()
+      if (!existing) throw new Error("Không tìm thấy nhân viên để cập nhật.")
+      this.db
+        .update(schema.pitEmployees)
+        .set({
+          code: input.code?.trim() || existing.code,
+          fullName: input.fullName.trim(),
+          taxCode: input.taxCode?.trim() || null,
+          citizenId: input.citizenId?.trim() || null,
+          contractType,
+          dependentCount,
+          baseSalaryVnd,
+          active: input.active ?? existing.active
+        })
+        .where(eq(schema.pitEmployees.id, input.id))
+        .run()
+      return this.listPitEmployees(workspaceId).find((e) => e.id === input.id)!
+    }
+
+    const id = randomUUID()
+    const code = input.code?.trim() || `NV-${id.slice(0, 6).toUpperCase()}`
+    this.db
+      .insert(schema.pitEmployees)
+      .values({
+        id,
+        workspaceId,
+        code,
+        fullName: input.fullName.trim(),
+        taxCode: input.taxCode?.trim() || null,
+        citizenId: input.citizenId?.trim() || null,
+        contractType,
+        dependentCount,
+        baseSalaryVnd,
+        active: input.active !== false
+      })
+      .run()
+    return this.listPitEmployees(workspaceId).find((e) => e.id === id)!
+  }
+
+  deletePitEmployee(workspaceId: string, id: string): boolean {
+    const existing = this.db
+      .select()
+      .from(schema.pitEmployees)
+      .where(and(eq(schema.pitEmployees.id, id), eq(schema.pitEmployees.workspaceId, workspaceId)))
+      .get()
+    if (!existing) return false
+    const hasPayroll = this.db
+      .select({ id: schema.pitPayrollEntries.id })
+      .from(schema.pitPayrollEntries)
+      .where(and(eq(schema.pitPayrollEntries.employeeId, id), eq(schema.pitPayrollEntries.workspaceId, workspaceId)))
+      .get()
+    if (hasPayroll) {
+      throw new Error("Nhân viên đã có bảng lương / khấu trừ TNCN; hãy xóa kỳ lương trước khi xóa hồ sơ.")
+    }
+    this.db
+      .delete(schema.pitEmployees)
+      .where(and(eq(schema.pitEmployees.id, id), eq(schema.pitEmployees.workspaceId, workspaceId)))
+      .run()
+    return true
+  }
+
+  listPitPayrollEntries(
+    workspaceId: string,
+    opts: { periodYm?: string; year?: number; quarter?: number } = {}
+  ): PitPayrollEntryDTO[] {
+    const emps = this.listPitEmployees(workspaceId)
+    const empMap = new Map(emps.map((e) => [e.id, e]))
+    const rows = this.db
+      .select()
+      .from(schema.pitPayrollEntries)
+      .where(eq(schema.pitPayrollEntries.workspaceId, workspaceId))
+      .orderBy(desc(schema.pitPayrollEntries.periodYm), asc(schema.pitPayrollEntries.createdAt))
+      .all()
+
+    return rows
+      .filter((r) => {
+        if (opts.periodYm && r.periodYm !== opts.periodYm) return false
+        if (opts.year && !r.periodYm.startsWith(`${opts.year}-`)) return false
+        if (opts.quarter && opts.year) {
+          const m = Number(r.periodYm.slice(5, 7))
+          const q = Math.ceil(m / 3)
+          if (q !== opts.quarter) return false
+        }
+        return true
+      })
+      .map((r) => {
+        const emp = empMap.get(r.employeeId)
+        return {
+          id: r.id,
+          workspaceId: r.workspaceId,
+          employeeId: r.employeeId,
+          employeeCode: emp?.code ?? "NV",
+          employeeName: emp?.fullName ?? "Nhân viên",
+          employeeTaxCode: emp?.taxCode ?? null,
+          employeeCitizenId: emp?.citizenId ?? null,
+          contractType: emp?.contractType ?? "labor_contract",
+          periodYm: r.periodYm,
+          grossIncomeVnd: r.grossIncomeVnd,
+          nonTaxableAllowanceVnd: r.nonTaxableAllowanceVnd,
+          socialInsuranceVnd: r.socialInsuranceVnd,
+          personalDeductionVnd: r.personalDeductionVnd,
+          dependentCount: r.dependentCount,
+          dependentDeductionVnd: r.dependentDeductionVnd,
+          taxableIncomeVnd: r.taxableIncomeVnd,
+          pitWithheldVnd: r.pitWithheldVnd,
+          netPayVnd: r.netPayVnd,
+          journalEntryId: r.journalEntryId ?? null,
+          voucherNo: r.voucherNo ?? null,
+          createdAt: r.createdAt
+        }
+      })
+  }
+
+  postPitPayrollEntry(
+    workspaceId: string,
+    input: {
+      employeeId: string
+      periodYm: string
+      grossIncomeVnd: number
+      nonTaxableAllowanceVnd?: number
+      socialInsuranceVnd?: number
+      dependentCount?: number
+      hasCommitment08?: boolean
+      postJournal?: boolean
+    }
+  ): PitPayrollEntryDTO {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(input.periodYm)) {
+      throw new Error("Kỳ tính thuế TNCN phải có định dạng YYYY-MM (VD: 2026-07).")
+    }
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const emp = this.db
+      .select()
+      .from(schema.pitEmployees)
+      .where(and(eq(schema.pitEmployees.id, input.employeeId), eq(schema.pitEmployees.workspaceId, workspaceId)))
+      .get()
+    if (!emp) throw new Error("Không tìm thấy nhân viên trong workspace.")
+
+    const [yStr, mStr] = input.periodYm.split("-")
+    const year = Number(yStr)
+    const lastDay = new Date(year, Number(mStr), 0).getDate()
+    const voucherDate = `${input.periodYm}-${String(lastDay).padStart(2, "0")}`
+    this.assertNotLocked(ws.lockDate, voucherDate)
+
+    const calc = computeMonthlyPit({
+      contractType: (emp.contractType as PitContractType) || "labor_contract",
+      grossIncomeVnd: input.grossIncomeVnd,
+      nonTaxableAllowanceVnd: input.nonTaxableAllowanceVnd,
+      socialInsuranceVnd: input.socialInsuranceVnd,
+      dependentCount: input.dependentCount ?? emp.dependentCount,
+      year,
+      hasCommitment08: input.hasCommitment08
+    })
+
+    const id = randomUUID()
+    const willPostJournal = input.postJournal !== false && calc.grossIncomeVnd > 0
+    const entryId = willPostJournal ? randomUUID() : null
+    const voucherNo = willPostJournal
+      ? `TNCN-${input.periodYm.replace("-", "")}-${randomUUID().slice(0, 4).toUpperCase()}`
+      : null
+    const salaryExpenseAcc = ws.accountingRegime === "TT133_2016" ? "6422" : "6421"
+
+    this.db.transaction((trx) => {
+      if (willPostJournal && entryId && voucherNo) {
+        trx
+          .insert(schema.journalEntries)
+          .values({
+            id: entryId,
+            workspaceId,
+            transactionId: null,
+            voucherNo,
+            voucherDate,
+            description: `Hạch toán lương & khấu trừ TNCN kỳ ${input.periodYm} — ${emp.fullName}`,
+            status: "posted",
+            postedBy: "pit_payroll"
+          })
+          .run()
+
+        trx
+          .insert(schema.journalLines)
+          .values({
+            id: randomUUID(),
+            entryId,
+            debitAccount: salaryExpenseAcc,
+            creditAccount: "334",
+            amountVnd: calc.grossIncomeVnd,
+            description: `Chi phí tiền lương ${emp.fullName} (${input.periodYm})`
+          })
+          .run()
+
+        if (calc.socialInsuranceVnd > 0) {
+          trx
+            .insert(schema.journalLines)
+            .values({
+              id: randomUUID(),
+              entryId,
+              debitAccount: "334",
+              creditAccount: "3383",
+              amountVnd: calc.socialInsuranceVnd,
+              description: `Khấu trừ BHXH/BHYT/BHTN NLĐ ${emp.fullName}`
+            })
+            .run()
+        }
+
+        if (calc.pitWithheldVnd > 0) {
+          trx
+            .insert(schema.journalLines)
+            .values({
+              id: randomUUID(),
+              entryId,
+              debitAccount: "334",
+              creditAccount: "3335",
+              amountVnd: calc.pitWithheldVnd,
+              description: `Khấu trừ thuế TNCN phải nộp NSNN (TK 3335) — ${emp.fullName}`
+            })
+            .run()
+        }
+      }
+
+      trx
+        .insert(schema.pitPayrollEntries)
+        .values({
+          id,
+          workspaceId,
+          employeeId: emp.id,
+          periodYm: input.periodYm,
+          grossIncomeVnd: calc.grossIncomeVnd,
+          nonTaxableAllowanceVnd: calc.nonTaxableAllowanceVnd,
+          socialInsuranceVnd: calc.socialInsuranceVnd,
+          personalDeductionVnd: calc.personalDeductionVnd,
+          dependentCount: calc.dependentCount,
+          dependentDeductionVnd: calc.dependentDeductionVnd,
+          taxableIncomeVnd: calc.taxableIncomeVnd,
+          pitWithheldVnd: calc.pitWithheldVnd,
+          netPayVnd: calc.netPayVnd,
+          journalEntryId: entryId,
+          voucherNo
+        })
+        .run()
+    })
+
+    return this.listPitPayrollEntries(workspaceId, { periodYm: input.periodYm }).find((e) => e.id === id)!
+  }
+
+  deletePitPayrollEntry(workspaceId: string, id: string): boolean {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    const row = this.db
+      .select()
+      .from(schema.pitPayrollEntries)
+      .where(and(eq(schema.pitPayrollEntries.id, id), eq(schema.pitPayrollEntries.workspaceId, workspaceId)))
+      .get()
+    if (!row) return false
+    this.assertNotLocked(ws?.lockDate, `${row.periodYm}-28`)
+    this.db.transaction((trx) => {
+      if (row.journalEntryId) {
+        trx
+          .delete(schema.journalEntries)
+          .where(and(eq(schema.journalEntries.id, row.journalEntryId), eq(schema.journalEntries.workspaceId, workspaceId)))
+          .run()
+      }
+      trx
+        .delete(schema.pitPayrollEntries)
+        .where(and(eq(schema.pitPayrollEntries.id, id), eq(schema.pitPayrollEntries.workspaceId, workspaceId)))
+        .run()
+    })
+    return true
+  }
+
+  getPitDeclaration05(
+    workspaceId: string,
+    opts: {
+      formCode?: "05/KK-TNCN" | "05/QTT-TNCN"
+      taxPeriodType?: "monthly" | "quarterly" | "annual"
+      year?: number
+      periodNumber?: number
+      periodYm?: string
+    } = {}
+  ): PitDeclaration05Report {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+
+    const now = new Date()
+    let year = opts.year ?? now.getFullYear()
+    let periodNumber = opts.periodNumber
+    let taxPeriodType = opts.taxPeriodType
+    if (opts.periodYm && /^\d{4}-(0[1-9]|1[0-2])$/.test(opts.periodYm)) {
+      year = Number(opts.periodYm.slice(0, 4))
+      periodNumber = Number(opts.periodYm.slice(5, 7))
+      taxPeriodType ??= "monthly"
+    }
+    const formCode = opts.formCode ?? (taxPeriodType === "annual" ? "05/QTT-TNCN" : "05/KK-TNCN")
+    taxPeriodType ??= formCode === "05/QTT-TNCN" ? "annual" : "monthly"
+
+    const entries =
+      taxPeriodType === "annual"
+        ? this.listPitPayrollEntries(workspaceId, { year })
+        : taxPeriodType === "monthly"
+          ? this.listPitPayrollEntries(workspaceId, {
+              periodYm: `${year}-${String(periodNumber ?? now.getMonth() + 1).padStart(2, "0")}`
+            })
+          : this.listPitPayrollEntries(workspaceId, {
+              year,
+              quarter: periodNumber ?? Math.floor(now.getMonth() / 3) + 1
+            })
+
+    return computePitDeclaration05({
+      workspaceName: ws.name,
+      workspaceTaxCode: ws.taxCode,
+      formCode,
+      taxPeriodType,
+      year,
+      periodNumber,
+      entries
+    })
+  }
+
+  exportHtkk05TncnXml(
+    workspaceId: string,
+    opts: Parameters<TTaxService["getPitDeclaration05"]>[1] = {}
+  ) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const report = this.getPitDeclaration05(workspaceId, opts)
+    const xml = renderHtkk05TncnXml(report, { address: ws.address })
+    const tag = report.formCode === "05/QTT-TNCN" ? `05_QTT_TNCN_${report.year}` : `05_KK_TNCN_${report.periodLabel.replace("/", "_")}`
+    return {
+      filename: `${tag}_${ws.taxCode}.xml`,
+      buffer: Buffer.from(xml, "utf8")
+    }
+  }
+
+  // ============================================================================
+  // Inventory / Stock Card Module (TK 152/156 + COGS TK 632)
+  // ============================================================================
+
+  private mapInventoryItemRow(r: typeof schema.inventoryItems.$inferSelect): InventoryItemDTO {
+    return {
+      id: r.id,
+      workspaceId: r.workspaceId,
+      sku: r.sku,
+      name: r.name,
+      unit: r.unit,
+      accountCode: r.accountCode,
+      cogsAccountCode: r.cogsAccountCode,
+      costingMethod: r.costingMethod === "fifo" ? "fifo" : "weighted_average",
+      quantityOnHand: r.quantityOnHand,
+      averageUnitCostVnd: r.averageUnitCostVnd,
+      totalValueVnd: r.totalValueVnd,
+      reorderLevel: r.reorderLevel,
+      createdAt: r.createdAt
+    }
+  }
+
+  listInventoryItems(workspaceId: string): InventoryItemDTO[] {
+    return this.db
+      .select()
+      .from(schema.inventoryItems)
+      .where(eq(schema.inventoryItems.workspaceId, workspaceId))
+      .orderBy(asc(schema.inventoryItems.sku))
+      .all()
+      .map((r) => this.mapInventoryItemRow(r))
+  }
+
+  upsertInventoryItem(
+    workspaceId: string,
+    input: {
+      id?: string
+      sku: string
+      name: string
+      unit?: string
+      accountCode?: string
+      cogsAccountCode?: string
+      costingMethod?: InventoryCostingMethod
+      reorderLevel?: number
+    }
+  ): InventoryItemDTO {
+    const sku = input.sku?.trim()
+    const name = input.name?.trim()
+    if (!sku || !name) throw new Error("Mã SKU và tên vật tư / hàng hóa không được để trống.")
+    const costingMethod: InventoryCostingMethod = input.costingMethod === "fifo" ? "fifo" : "weighted_average"
+    const accountCode = input.accountCode?.trim() || "156"
+    const cogsAccountCode = input.cogsAccountCode?.trim() || "632"
+    const unit = input.unit?.trim() || "Cái"
+    const reorderLevel = Math.max(0, Number(input.reorderLevel) || 0)
+
+    if (input.id) {
+      const existing = this.db
+        .select()
+        .from(schema.inventoryItems)
+        .where(and(eq(schema.inventoryItems.id, input.id), eq(schema.inventoryItems.workspaceId, workspaceId)))
+        .get()
+      if (!existing) throw new Error("Không tìm thấy mã hàng tồn kho.")
+      const hasMovements = Boolean(
+        this.db
+          .select({ id: schema.inventoryMovements.id })
+          .from(schema.inventoryMovements)
+          .where(and(eq(schema.inventoryMovements.itemId, existing.id), eq(schema.inventoryMovements.workspaceId, workspaceId)))
+          .get()
+      )
+      if (hasMovements && (existing.costingMethod !== costingMethod || existing.accountCode !== accountCode)) {
+        throw new Error("Không thể đổi phương pháp tính giá xuất hoặc tài khoản kho sau khi mã hàng đã phát sinh nhập/xuất.")
+      }
+      this.db
+        .update(schema.inventoryItems)
+        .set({ sku, name, unit, accountCode, cogsAccountCode, costingMethod, reorderLevel })
+        .where(eq(schema.inventoryItems.id, input.id))
+        .run()
+      const updated = this.db.select().from(schema.inventoryItems).where(eq(schema.inventoryItems.id, input.id)).get()!
+      return this.mapInventoryItemRow(updated)
+    }
+
+    const id = randomUUID()
+    this.db
+      .insert(schema.inventoryItems)
+      .values({
+        id,
+        workspaceId,
+        sku,
+        name,
+        unit,
+        accountCode,
+        cogsAccountCode,
+        costingMethod,
+        quantityOnHand: 0,
+        averageUnitCostVnd: 0,
+        totalValueVnd: 0,
+        reorderLevel
+      })
+      .run()
+    const row = this.db.select().from(schema.inventoryItems).where(eq(schema.inventoryItems.id, id)).get()!
+    return this.mapInventoryItemRow(row)
+  }
+
+  deleteInventoryItem(workspaceId: string, id: string): boolean {
+    const existing = this.db
+      .select()
+      .from(schema.inventoryItems)
+      .where(and(eq(schema.inventoryItems.id, id), eq(schema.inventoryItems.workspaceId, workspaceId)))
+      .get()
+    if (!existing) return false
+    const hasMv = this.db
+      .select({ id: schema.inventoryMovements.id })
+      .from(schema.inventoryMovements)
+      .where(and(eq(schema.inventoryMovements.itemId, id), eq(schema.inventoryMovements.workspaceId, workspaceId)))
+      .get()
+    if (hasMv) {
+      throw new Error("Mã hàng đã phát sinh thẻ kho nhập/xuất; không thể xóa trực tiếp.")
+    }
+    this.db
+      .delete(schema.inventoryItems)
+      .where(and(eq(schema.inventoryItems.id, id), eq(schema.inventoryItems.workspaceId, workspaceId)))
+      .run()
+    return true
+  }
+
+  recordInventoryMovement(
+    workspaceId: string,
+    input: {
+      itemId: string
+      movementType: "in" | "out" | "adjustment"
+      movementDate: string
+      quantity: number
+      unitCostVnd?: number
+      counterAccount?: string
+      postJournal?: boolean
+      voucherNo?: string
+      transactionId?: string
+      note?: string
+    }
+  ): { movement: InventoryMovementDTO; item: InventoryItemDTO } {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const movementDate = input.movementDate?.trim() || new Date().toISOString().slice(0, 10)
+    this.assertNotLocked(ws.lockDate, movementDate)
+
+    const item = this.db
+      .select()
+      .from(schema.inventoryItems)
+      .where(and(eq(schema.inventoryItems.id, input.itemId), eq(schema.inventoryItems.workspaceId, workspaceId)))
+      .get()
+    if (!item) throw new Error("Không tìm thấy mã hàng tồn kho.")
+
+    if (input.transactionId) {
+      const txOwner = this.db
+        .select({ id: schema.transactions.id })
+        .from(schema.transactions)
+        .where(and(eq(schema.transactions.id, input.transactionId), eq(schema.transactions.workspaceId, workspaceId)))
+        .get()
+      if (!txOwner) throw new Error("Giao dịch liên kết không thuộc workspace hiện tại.")
+    }
+
+    const priorMovements = this.db
+      .select()
+      .from(schema.inventoryMovements)
+      .where(and(eq(schema.inventoryMovements.itemId, item.id), eq(schema.inventoryMovements.workspaceId, workspaceId)))
+      .orderBy(asc(schema.inventoryMovements.movementDate), asc(schema.inventoryMovements.createdAt))
+      .all()
+
+    const method: InventoryCostingMethod = item.costingMethod === "fifo" ? "fifo" : "weighted_average"
+    // Insert at chronological position by movementDate (after any same-date movements) so backdated entries replay cleanly
+    let insertIdx = priorMovements.length
+    for (let i = 0; i < priorMovements.length; i++) {
+      if (priorMovements[i]!.movementDate > movementDate) {
+        insertIdx = i
+        break
+      }
+    }
+    const isBackdated = insertIdx < priorMovements.length
+    if (isBackdated) {
+      for (let i = insertIdx; i < priorMovements.length; i++) {
+        this.assertNotLocked(ws.lockDate, priorMovements[i]!.movementDate)
+      }
+    }
+
+    const chronological = [
+      ...priorMovements.slice(0, insertIdx).map((m) => ({
+        existing: m,
+        stepInput: {
+          movementType: m.movementType as "in" | "out" | "adjustment",
+          quantity: m.quantity,
+          unitCostVnd: m.unitCostVnd
+        }
+      })),
+      {
+        existing: null,
+        stepInput: {
+          movementType: input.movementType,
+          quantity: Number(input.quantity),
+          unitCostVnd: input.unitCostVnd !== undefined ? Math.round(Number(input.unitCostVnd)) : undefined
+        }
+      },
+      ...priorMovements.slice(insertIdx).map((m) => ({
+        existing: m,
+        stepInput: {
+          movementType: m.movementType as "in" | "out" | "adjustment",
+          quantity: m.quantity,
+          unitCostVnd: m.unitCostVnd
+        }
+      }))
+    ]
+    const replayed = replayInventoryMovements(
+      method,
+      chronological.map((c) => c.stepInput)
+    )
+    const insertedStep = replayed.steps[insertIdx]!
+
+    const mvId = randomUUID()
+    const prefix = input.movementType === "in" ? "PNK" : input.movementType === "out" ? "PXK" : "DCK"
+    const voucherNo = input.voucherNo?.trim() || `${prefix}-${movementDate.replace(/-/g, "").slice(0, 6)}-${randomUUID().slice(0, 4).toUpperCase()}`
+
+    const shouldPostOutCogs = input.movementType === "out" && input.postJournal !== false && insertedStep.totalCostVnd > 0
+    const shouldPostIn =
+      input.movementType === "in" &&
+      input.postJournal === true &&
+      Boolean(input.counterAccount?.trim()) &&
+      insertedStep.totalCostVnd > 0
+    const entryId = shouldPostOutCogs || shouldPostIn ? randomUUID() : null
+
+    this.db.transaction((trx) => {
+      if (shouldPostOutCogs && entryId) {
+        trx
+          .insert(schema.journalEntries)
+          .values({
+            id: entryId,
+            workspaceId,
+            transactionId: input.transactionId ?? null,
+            voucherNo,
+            voucherDate: movementDate,
+            description: input.note?.trim() || `Xuất kho ghi nhận giá vốn (TK ${item.cogsAccountCode}/${item.accountCode}) — ${item.sku} ${item.name}`,
+            status: "posted",
+            postedBy: "inventory_cogs"
+          })
+          .run()
+        trx
+          .insert(schema.journalLines)
+          .values({
+            id: randomUUID(),
+            entryId,
+            debitAccount: item.cogsAccountCode || "632",
+            creditAccount: item.accountCode || "156",
+            amountVnd: insertedStep.totalCostVnd,
+            description: `Giá vốn xuất kho ${insertedStep.quantity} ${item.unit} ${item.sku} (${method === "fifo" ? "FIFO" : "Bình quân gia quyền"})`
+          })
+          .run()
+      } else if (shouldPostIn && entryId) {
+        trx
+          .insert(schema.journalEntries)
+          .values({
+            id: entryId,
+            workspaceId,
+            transactionId: input.transactionId ?? null,
+            voucherNo,
+            voucherDate: movementDate,
+            description: input.note?.trim() || `Nhập kho ${item.sku} — ${item.name}`,
+            status: "posted",
+            postedBy: "inventory_in"
+          })
+          .run()
+        trx
+          .insert(schema.journalLines)
+          .values({
+            id: randomUUID(),
+            entryId,
+            debitAccount: item.accountCode || "156",
+            creditAccount: input.counterAccount!.trim(),
+            amountVnd: insertedStep.totalCostVnd,
+            description: `Nhập kho ${insertedStep.quantity} ${item.unit} ${item.sku}`
+          })
+          .run()
+      }
+
+      trx
+        .insert(schema.inventoryMovements)
+        .values({
+          id: mvId,
+          workspaceId,
+          itemId: item.id,
+          movementType: input.movementType,
+          movementDate,
+          voucherNo,
+          quantity: insertedStep.quantity,
+          unitCostVnd: insertedStep.unitCostVnd,
+          totalCostVnd: insertedStep.totalCostVnd,
+          remainingQtyAfter: insertedStep.remainingQtyAfter,
+          avgCostAfterVnd: insertedStep.avgCostAfterVnd,
+          counterAccount: input.counterAccount?.trim() || (input.movementType === "out" ? item.cogsAccountCode || "632" : null),
+          transactionId: input.transactionId ?? null,
+          journalEntryId: entryId,
+          note: input.note?.trim() || null
+        })
+        .run()
+
+      // If a backdated movement shifted subsequent costs/running balances, keep subsequent rows & COGS journals synchronized
+      if (isBackdated) {
+        for (let i = insertIdx + 1; i < chronological.length; i++) {
+          const prevRow = chronological[i]!.existing
+          const nextStep = replayed.steps[i]!
+          if (!prevRow) continue
+          trx
+            .update(schema.inventoryMovements)
+            .set({
+              unitCostVnd: nextStep.unitCostVnd,
+              totalCostVnd: nextStep.totalCostVnd,
+              remainingQtyAfter: nextStep.remainingQtyAfter,
+              avgCostAfterVnd: nextStep.avgCostAfterVnd
+            })
+            .where(eq(schema.inventoryMovements.id, prevRow.id))
+            .run()
+          if (prevRow.journalEntryId && prevRow.totalCostVnd !== nextStep.totalCostVnd) {
+            trx
+              .update(schema.journalLines)
+              .set({ amountVnd: nextStep.totalCostVnd })
+              .where(eq(schema.journalLines.entryId, prevRow.journalEntryId))
+              .run()
+          }
+        }
+      }
+
+      trx
+        .update(schema.inventoryItems)
+        .set({
+          quantityOnHand: replayed.quantityOnHand,
+          averageUnitCostVnd: replayed.averageUnitCostVnd,
+          totalValueVnd: replayed.totalValueVnd
+        })
+        .where(eq(schema.inventoryItems.id, item.id))
+        .run()
+    })
+
+    const savedItem = this.mapInventoryItemRow(
+      this.db.select().from(schema.inventoryItems).where(eq(schema.inventoryItems.id, item.id)).get()!
+    )
+    const savedMv = this.db.select().from(schema.inventoryMovements).where(eq(schema.inventoryMovements.id, mvId)).get()!
+    return {
+      item: savedItem,
+      movement: {
+        id: savedMv.id,
+        workspaceId: savedMv.workspaceId,
+        itemId: savedMv.itemId,
+        itemSku: savedItem.sku,
+        itemName: savedItem.name,
+        movementType: savedMv.movementType as InventoryMovementDTO["movementType"],
+        movementDate: savedMv.movementDate,
+        voucherNo: savedMv.voucherNo,
+        quantity: savedMv.quantity,
+        unitCostVnd: savedMv.unitCostVnd,
+        totalCostVnd: savedMv.totalCostVnd,
+        remainingQtyAfter: savedMv.remainingQtyAfter,
+        avgCostAfterVnd: savedMv.avgCostAfterVnd,
+        counterAccount: savedMv.counterAccount,
+        transactionId: savedMv.transactionId,
+        journalEntryId: savedMv.journalEntryId,
+        note: savedMv.note,
+        createdAt: savedMv.createdAt
+      }
+    }
+  }
+
+  getInventoryStockCard(
+    workspaceId: string,
+    itemId: string,
+    opts: { dateFrom?: string; dateTo?: string } = {}
+  ): InventoryStockCardReport {
+    const itemRow = this.db
+      .select()
+      .from(schema.inventoryItems)
+      .where(and(eq(schema.inventoryItems.id, itemId), eq(schema.inventoryItems.workspaceId, workspaceId)))
+      .get()
+    if (!itemRow) throw new Error("Không tìm thấy mã hàng để xem thẻ kho.")
+    const item = this.mapInventoryItemRow(itemRow)
+
+    const allMvs = this.db
+      .select()
+      .from(schema.inventoryMovements)
+      .where(and(eq(schema.inventoryMovements.itemId, item.id), eq(schema.inventoryMovements.workspaceId, workspaceId)))
+      .orderBy(asc(schema.inventoryMovements.movementDate), asc(schema.inventoryMovements.createdAt))
+      .all()
+
+    const method: InventoryCostingMethod = item.costingMethod === "fifo" ? "fifo" : "weighted_average"
+    const replayedAll =
+      allMvs.length > 0
+        ? replayInventoryMovements(
+            method,
+            allMvs.map((m) => ({
+              movementType: m.movementType as "in" | "out" | "adjustment",
+              quantity: m.quantity,
+              unitCostVnd: m.unitCostVnd
+            }))
+          )
+        : null
+
+    let openingQty = 0
+    let openingValueVnd = 0
+    let totalInQty = 0
+    let totalInValueVnd = 0
+    let totalOutQty = 0
+    let totalOutValueVnd = 0
+    const periodMovements: InventoryMovementDTO[] = []
+
+    for (let idx = 0; idx < allMvs.length; idx++) {
+      const m = allMvs[idx]!
+      const step = replayedAll?.steps[idx]
+      if (opts.dateFrom && m.movementDate < opts.dateFrom) {
+        openingQty = step ? step.remainingQtyAfter : m.remainingQtyAfter
+        openingValueVnd = step ? step.remainingValueAfter : Math.round(m.remainingQtyAfter * m.avgCostAfterVnd)
+        continue
+      }
+      if (opts.dateTo && m.movementDate > opts.dateTo) continue
+      if (m.movementType === "in" || (m.movementType === "adjustment" && m.quantity > 0)) {
+        totalInQty += m.quantity
+        totalInValueVnd += m.totalCostVnd
+      } else {
+        totalOutQty += Math.abs(m.quantity)
+        totalOutValueVnd += m.totalCostVnd
+      }
+      periodMovements.push({
+        id: m.id,
+        workspaceId: m.workspaceId,
+        itemId: m.itemId,
+        itemSku: item.sku,
+        itemName: item.name,
+        movementType: m.movementType as InventoryMovementDTO["movementType"],
+        movementDate: m.movementDate,
+        voucherNo: m.voucherNo,
+        quantity: m.quantity,
+        unitCostVnd: m.unitCostVnd,
+        totalCostVnd: m.totalCostVnd,
+        remainingQtyAfter: m.remainingQtyAfter,
+        avgCostAfterVnd: m.avgCostAfterVnd,
+        counterAccount: m.counterAccount,
+        transactionId: m.transactionId,
+        journalEntryId: m.journalEntryId,
+        note: m.note,
+        createdAt: m.createdAt
+      })
+    }
+
+    const closingQty = periodMovements.length > 0 ? periodMovements[periodMovements.length - 1]!.remainingQtyAfter : openingQty
+    const closingValueVnd = Math.max(0, openingValueVnd + totalInValueVnd - totalOutValueVnd)
+
+    return {
+      item,
+      dateFrom: opts.dateFrom,
+      dateTo: opts.dateTo,
+      openingQty,
+      openingValueVnd,
+      totalInQty,
+      totalInValueVnd,
+      totalOutQty,
+      totalOutValueVnd,
+      closingQty,
+      closingValueVnd,
+      movements: periodMovements
+    }
+  }
+
+  // ============================================================================
+  // T-CRM <-> T-Tax Bridge (Idempotent by crmInvoiceId)
+  // ============================================================================
+
+  async receiveCrmInvoice(
+    workspaceId: string,
+    payload: CrmInvoicePayload
+  ): Promise<{
+    crmInvoiceId: string
+    transactionId: string
+    invoiceNumber?: string | null
+    totalAmount: number
+    status: "imported" | "duplicate"
+  }> {
+    const normalized = normalizeCrmInvoicePayload(payload)
+    const lockKey = `${workspaceId}:${normalized.crmInvoiceId}`
+    const inflight = this.crmInflight.get(lockKey)
+    if (inflight) {
+      const prev = await inflight
+      return { ...prev, status: "duplicate" }
+    }
+    const task = this.receiveCrmInvoiceInner(workspaceId, normalized)
+    this.crmInflight.set(lockKey, task)
+    try {
+      return await task
+    } finally {
+      if (this.crmInflight.get(lockKey) === task) {
+        this.crmInflight.delete(lockKey)
+      }
+    }
+  }
+
+  private async receiveCrmInvoiceInner(
+    workspaceId: string,
+    normalized: ReturnType<typeof normalizeCrmInvoicePayload>
+  ): Promise<{
+    crmInvoiceId: string
+    transactionId: string
+    invoiceNumber?: string | null
+    totalAmount: number
+    status: "imported" | "duplicate"
+  }> {
+    // Idempotent deduplication by crmInvoiceId stored in extra_json
+    const existing = this.sqlite
+      .prepare(
+        `SELECT id, invoice_number AS invoiceNumber, total_amount AS totalAmount
+         FROM transactions
+         WHERE workspace_id = ? AND json_extract(extra_json, '$.crmBridge.crmInvoiceId') = ?
+         LIMIT 1`
+      )
+      .get(workspaceId, normalized.crmInvoiceId) as
+      | { id: string; invoiceNumber: string | null; totalAmount: number }
+      | undefined
+
+    if (existing) {
+      return {
+        crmInvoiceId: normalized.crmInvoiceId,
+        transactionId: existing.id,
+        invoiceNumber: existing.invoiceNumber,
+        totalAmount: existing.totalAmount,
+        status: "duplicate"
+      }
+    }
+
+    const created = await this.createManualTransaction(workspaceId, {
+      name: normalized.name,
+      merchant: normalized.merchant,
+      merchantTaxCode: normalized.merchantTaxCode,
+      direction: "output",
+      preTaxAmount: normalized.preTaxAmount,
+      vatAmount: normalized.vatAmount,
+      totalAmount: normalized.totalAmount,
+      currencyCode: normalized.currencyCode,
+      vatRateCode: normalized.vatRateCode,
+      invoiceSymbol: normalized.invoiceSymbol,
+      invoiceNumber: normalized.invoiceNumber,
+      categoryCode: "sales",
+      issuedAt: normalized.issuedAt,
+      paymentMethod: normalized.paymentMethod,
+      paymentStatus: normalized.paymentStatus,
+      note: normalized.note,
+      items: normalized.items,
+      extra: normalized.extra
+    })
+
+    if (normalized.merchantTaxCode) {
+      this.db
+        .insert(schema.counterparties)
+        .values({
+          id: randomUUID(),
+          workspaceId,
+          taxCode: normalized.merchantTaxCode,
+          name: normalized.merchant,
+          address: (normalized.extra.crmBridge as { customerAddress?: string | null })?.customerAddress ?? null,
+          status: "active"
+        })
+        .onConflictDoNothing()
+        .run()
+    }
+
+    return {
+      crmInvoiceId: normalized.crmInvoiceId,
+      transactionId: created.id,
+      invoiceNumber: created.invoiceNumber,
+      totalAmount: created.totalAmount,
+      status: "imported"
+    }
+  }
+
+  async importCrmInvoices(
+    workspaceId: string,
+    opts: {
+      invoices?: CrmInvoicePayload[]
+      crmBaseUrl?: string
+      bearerToken?: string
+      dateFrom?: string
+      dateTo?: string
+    } = {}
+  ): Promise<CrmInvoiceImportResult> {
+    const list =
+      opts.invoices !== undefined
+        ? opts.invoices
+        : await fetchCrmInvoicesFromLocalhost({
+            crmBaseUrl: opts.crmBaseUrl,
+            bearerToken: opts.bearerToken,
+            dateFrom: opts.dateFrom,
+            dateTo: opts.dateTo
+          })
+
+    let imported = 0
+    let skippedDuplicates = 0
+    const errors: Array<{ crmInvoiceId: string; error: string }> = []
+    const transactions: CrmInvoiceImportResult["transactions"] = []
+
+    for (const raw of list) {
+      const id = String(raw?.crmInvoiceId ?? "")
+      try {
+        const res = await this.receiveCrmInvoice(workspaceId, raw)
+        transactions.push(res)
+        if (res.status === "imported") imported += 1
+        else skippedDuplicates += 1
+      } catch (err) {
+        errors.push({
+          crmInvoiceId: id || "unknown",
+          error: err instanceof Error ? err.message : String(err)
+        })
+      }
+    }
+
+    return { imported, skippedDuplicates, errors, transactions }
   }
 
   listAiSessions(workspaceId: string): AiCopilotSession[] {
