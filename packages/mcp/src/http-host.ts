@@ -135,7 +135,7 @@ function acquireTokensLock(lockPath: string, timeoutMs = 2500): boolean {
  */
 export function syncTHubMcpToken(
   token: string,
-  opts: { appId?: string; tokensPath?: string; skipRealFile?: boolean; env?: NodeJS.ProcessEnv } = {}
+  opts: { appId?: string; tokensPath?: string; skipRealFile?: boolean; env?: NodeJS.ProcessEnv; lockTimeoutMs?: number } = {}
 ): string | null {
   const cleanToken = token?.trim()
   if (!cleanToken) return null
@@ -155,24 +155,29 @@ export function syncTHubMcpToken(
   mkdirSync(dir, { recursive: true })
 
   const lockPath = `${target}.lock`
-  const acquired = acquireTokensLock(lockPath)
+  if (!acquireTokensLock(lockPath, opts.lockTimeoutMs ?? 2500)) return null
   try {
-    let map: Record<string, string> = {}
+    let map: Record<string, unknown> = {}
     try {
       const raw = readFileSync(target, "utf8")
       const parsed = JSON.parse(raw) as unknown
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          if (typeof v === "string") map[k] = v
-        }
+        map = { ...(parsed as Record<string, unknown>) }
       }
     } catch {
       map = {}
     }
 
     map[appId] = cleanToken
-    const sorted: Record<string, string> = {}
-    for (const k of Object.keys(map).sort()) sorted[k] = map[k]!
+    const sorted: Record<string, unknown> = {}
+    for (const k of Object.keys(map).sort()) {
+      Object.defineProperty(sorted, k, {
+        value: map[k],
+        enumerable: true,
+        writable: true,
+        configurable: true
+      })
+    }
     const payload = `${JSON.stringify(sorted, null, 2)}\n`
 
     const tmpPath = join(dir, `.mcp-tokens.${process.pid}.${randomBytes(6).toString("hex")}.tmp`)
@@ -203,12 +208,10 @@ export function syncTHubMcpToken(
       throw err
     }
   } finally {
-    if (acquired) {
-      try {
-        unlinkSync(lockPath)
-      } catch {
-        // ignore
-      }
+    try {
+      unlinkSync(lockPath)
+    } catch {
+      // ignore
     }
   }
 }

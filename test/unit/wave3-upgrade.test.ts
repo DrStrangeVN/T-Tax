@@ -1575,7 +1575,15 @@ describe("Wave 3 Review Hardening — Security, Bundled VN CAs, Real T-CRM Schem
     const dir = mkdtempSync(join(tmpdir(), "ttax-thub-sync-"))
     const tokensPath = join(dir, "T-Hub", "mcp-tokens.json")
     mkdirSync(join(dir, "T-Hub"), { recursive: true })
-    writeFileSync(tokensPath, JSON.stringify({ "t-crm": "keep-crm-tok" }), "utf8")
+    writeFileSync(
+      tokensPath,
+      JSON.stringify({
+        "t-crm": "keep-crm-tok",
+        "custom-app": { token: "nested-secret", scopes: ["read"] },
+        schema_version: 2
+      }),
+      "utf8"
+    )
 
     // Without THUB_MCP_TOKENS_PATH, isolated Vitest/TTAX_USER_DATA_DIR env returns null (never mutates real user file)
     expect(resolveTHubMcpTokensPath({ TTAX_USER_DATA_DIR: dir })).toBeNull()
@@ -1589,16 +1597,33 @@ describe("Wave 3 Review Hardening — Security, Bundled VN CAs, Real T-CRM Schem
     const host = new TTaxLocalMcpHttpHost(svc, "ttax_sync_initial")
     try {
       await host.start(0)
-      const afterStart = JSON.parse(readFileSync(tokensPath, "utf8")) as Record<string, string>
+      const afterStart = JSON.parse(readFileSync(tokensPath, "utf8")) as Record<string, unknown>
       expect(afterStart["t-crm"]).toBe("keep-crm-tok")
       expect(afterStart["t-tax"]).toBe("ttax_sync_initial")
+      expect(afterStart["custom-app"]).toEqual({ token: "nested-secret", scopes: ["read"] })
+      expect(afterStart["schema_version"]).toBe(2)
       expect(statSync(tokensPath).mode & 0o777).toBe(0o600)
 
       const rotated = host.rotateToken()
-      const afterRotate = JSON.parse(readFileSync(tokensPath, "utf8")) as Record<string, string>
+      const afterRotate = JSON.parse(readFileSync(tokensPath, "utf8")) as Record<string, unknown>
       expect(afterRotate["t-crm"]).toBe("keep-crm-tok")
       expect(afterRotate["t-tax"]).toBe(rotated)
+      expect(afterRotate["custom-app"]).toEqual({ token: "nested-secret", scopes: ["read"] })
+      expect(afterRotate["schema_version"]).toBe(2)
       expect(statSync(tokensPath).mode & 0o777).toBe(0o600)
+
+      // Holding an active lock must fail closed without overwriting mcp-tokens.json or unlinking the active lock
+      const lockPath = `${tokensPath}.lock`
+      const beforeLockRaw = readFileSync(tokensPath, "utf8")
+      writeFileSync(lockPath, `${process.pid} ${Math.floor(Date.now() / 1000)}\n`, "ascii")
+      try {
+        const blocked = syncTHubMcpToken("ttax_must_not_write", { tokensPath, lockTimeoutMs: 80 })
+        expect(blocked).toBeNull()
+        expect(readFileSync(tokensPath, "utf8")).toBe(beforeLockRaw)
+        expect(statSync(lockPath).isFile()).toBe(true)
+      } finally {
+        rmSync(lockPath, { force: true })
+      }
     } finally {
       await host.stop()
       conn.close()
