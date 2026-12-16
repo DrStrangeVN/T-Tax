@@ -5,16 +5,20 @@ import {
   closeSync,
   constants as fsConstants,
   fchmodSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync
 } from "node:fs"
 import { homedir, userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { performance } from "node:perf_hooks"
 import { createMcpHandler } from "@modelcontextprotocol/server"
 import { toNodeHandler } from "@modelcontextprotocol/node"
 import type { McpHostStatus } from "@t-tax/core"
@@ -48,7 +52,10 @@ export function resolveCanonicalHomeDir(): string {
 function expandCanonicalPath(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed === "~") return resolveCanonicalHomeDir()
-  if (trimmed.startsWith("~/")) return join(resolveCanonicalHomeDir(), trimmed.slice(2))
+  if (trimmed.startsWith("~/")) {
+    const rest = trimmed.slice(2).replace(/^\/+/, "")
+    return rest ? join(resolveCanonicalHomeDir(), rest) : resolveCanonicalHomeDir()
+  }
   return resolve(trimmed)
 }
 
@@ -84,16 +91,24 @@ function isPidDead(pid: number): boolean {
   }
 }
 
-function acquireTokensLock(lockPath: string, timeoutMs = 2500): boolean {
-  const deadline = Date.now() + timeoutMs
+interface LockOwnerId {
+  dev: number
+  ino: number
+}
+
+function acquireTokensLock(lockPath: string, timeoutMs = 2500): LockOwnerId | null {
+  const cleanTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 2500
+  const deadline = performance.now() + cleanTimeoutMs
+  const nofollowFlag = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0
   while (true) {
     let lfd: number | null = null
     try {
       lfd = openSync(lockPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
       fchmodSync(lfd, 0o600)
+      const st = fstatSync(lfd)
       writeFileSync(lfd, `${process.pid} ${Math.floor(Date.now() / 1000)}\n`, "ascii")
       closeSync(lfd)
-      return true
+      return { dev: st.dev, ino: st.ino }
     } catch (err) {
       if (lfd !== null) {
         try {
@@ -102,30 +117,53 @@ function acquireTokensLock(lockPath: string, timeoutMs = 2500): boolean {
           // ignore
         }
       }
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") return false
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") return null
+      let removedStale = false
       try {
-        const st = statSync(lockPath)
+        const st = lstatSync(lockPath)
+        const isReg = st.isFile()
         const ageMs = Date.now() - st.mtimeMs
-        let stale = ageMs > 10_000
-        if (!stale && ageMs > 250) {
-          const content = readFileSync(lockPath, "ascii").trim().split(/\s+/)
-          const ownerPid = Number(content[0])
-          if (isPidDead(ownerPid)) stale = true
+        let stale = isReg && ageMs > 10_000
+        if (isReg && !stale && ageMs > 250) {
+          let rfd: number | null = null
+          try {
+            rfd = openSync(lockPath, fsConstants.O_RDONLY | nofollowFlag)
+            const buf = Buffer.allocUnsafe(128)
+            const bytesRead = readSync(rfd, buf, 0, buf.length, 0)
+            const content = buf.subarray(0, bytesRead).toString("ascii").trim().split(/\s+/)
+            const ownerPid = Number(content[0])
+            if (isPidDead(ownerPid)) stale = true
+          } finally {
+            if (rfd !== null) {
+              try {
+                closeSync(rfd)
+              } catch {
+                // ignore
+              }
+            }
+          }
         }
         if (stale) {
-          try {
-            unlinkSync(lockPath)
-          } catch {
-            // ignore race
-          }
-          continue
+          unlinkSync(lockPath)
+          removedStale = true
         }
       } catch {
-        continue
+        // ignore race / unreadable / non-regular lockfile; still enforce deadline below
       }
-      if (Date.now() >= deadline) return false
-      sleepSyncMs(8)
+      if (performance.now() >= deadline) return null
+      if (!removedStale) sleepSyncMs(8)
     }
+  }
+}
+
+function releaseTokensLock(lockPath: string, owner: LockOwnerId): void {
+  try {
+    const st = lstatSync(lockPath)
+    if (st.dev === owner.dev && st.ino === owner.ino) {
+      unlinkSync(lockPath)
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -155,28 +193,26 @@ export function syncTHubMcpToken(
   mkdirSync(dir, { recursive: true })
 
   const lockPath = `${target}.lock`
-  if (!acquireTokensLock(lockPath, opts.lockTimeoutMs ?? 2500)) return null
+  const lockOwner = acquireTokensLock(lockPath, opts.lockTimeoutMs ?? 2500)
+  if (!lockOwner) return null
   try {
-    let map: Record<string, unknown> = {}
+    let map: Record<string, unknown> = Object.create(null) as Record<string, unknown>
     try {
       const raw = readFileSync(target, "utf8")
       const parsed = JSON.parse(raw) as unknown
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        map = { ...(parsed as Record<string, unknown>) }
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          map[k] = v
+        }
       }
     } catch {
-      map = {}
+      map = Object.create(null) as Record<string, unknown>
     }
 
     map[appId] = cleanToken
-    const sorted: Record<string, unknown> = {}
+    const sorted: Record<string, unknown> = Object.create(null) as Record<string, unknown>
     for (const k of Object.keys(map).sort()) {
-      Object.defineProperty(sorted, k, {
-        value: map[k],
-        enumerable: true,
-        writable: true,
-        configurable: true
-      })
+      sorted[k] = map[k]
     }
     const payload = `${JSON.stringify(sorted, null, 2)}\n`
 
@@ -186,6 +222,7 @@ export function syncTHubMcpToken(
       fd = openSync(tmpPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
       fchmodSync(fd, 0o600)
       writeFileSync(fd, payload, "utf8")
+      fsyncSync(fd)
       closeSync(fd)
       fd = null
       chmodSync(tmpPath, 0o600)
@@ -208,11 +245,7 @@ export function syncTHubMcpToken(
       throw err
     }
   } finally {
-    try {
-      unlinkSync(lockPath)
-    } catch {
-      // ignore
-    }
+    releaseTokensLock(lockPath, lockOwner)
   }
 }
 

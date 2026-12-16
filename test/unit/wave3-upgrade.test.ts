@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createServer as createHttpServer } from "node:http"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import forge from "node-forge"
@@ -1612,7 +1612,7 @@ describe("Wave 3 Review Hardening — Security, Bundled VN CAs, Real T-CRM Schem
       expect(afterRotate["schema_version"]).toBe(2)
       expect(statSync(tokensPath).mode & 0o777).toBe(0o600)
 
-      // Holding an active lock must fail closed without overwriting mcp-tokens.json or unlinking the active lock
+      // Holding an active lock, dangling symlink, or stale directory lock must fail closed within timeout without mutating tokens
       const lockPath = `${tokensPath}.lock`
       const beforeLockRaw = readFileSync(tokensPath, "utf8")
       writeFileSync(lockPath, `${process.pid} ${Math.floor(Date.now() / 1000)}\n`, "ascii")
@@ -1622,7 +1622,41 @@ describe("Wave 3 Review Hardening — Security, Bundled VN CAs, Real T-CRM Schem
         expect(readFileSync(tokensPath, "utf8")).toBe(beforeLockRaw)
         expect(statSync(lockPath).isFile()).toBe(true)
       } finally {
-        rmSync(lockPath, { force: true })
+        try {
+          unlinkSync(lockPath)
+        } catch {
+          // ignore
+        }
+      }
+
+      symlinkSync("/nonexistent/ttax/lock", lockPath)
+      try {
+        const t0 = performance.now()
+        const blockedSym = syncTHubMcpToken("ttax_must_not_write_sym", { tokensPath, lockTimeoutMs: 60 })
+        expect(blockedSym).toBeNull()
+        expect(performance.now() - t0).toBeLessThan(800)
+        expect(readFileSync(tokensPath, "utf8")).toBe(beforeLockRaw)
+        expect(lstatSync(lockPath).isSymbolicLink()).toBe(true)
+      } finally {
+        try {
+          unlinkSync(lockPath)
+        } catch {
+          // ignore
+        }
+      }
+
+      mkdirSync(lockPath)
+      const oldDate = new Date(Date.now() - 60_000)
+      utimesSync(lockPath, oldDate, oldDate)
+      try {
+        const t0 = performance.now()
+        const blockedDir = syncTHubMcpToken("ttax_must_not_write_dir", { tokensPath, lockTimeoutMs: 60 })
+        expect(blockedDir).toBeNull()
+        expect(performance.now() - t0).toBeLessThan(800)
+        expect(readFileSync(tokensPath, "utf8")).toBe(beforeLockRaw)
+        expect(statSync(lockPath).isDirectory()).toBe(true)
+      } finally {
+        rmSync(lockPath, { recursive: true, force: true })
       }
     } finally {
       await host.stop()
