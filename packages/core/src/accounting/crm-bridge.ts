@@ -31,9 +31,13 @@ export function normalizeVatRateCode(raw?: string | number | null): string {
   }
   const s = String(raw).trim().toUpperCase()
   if (s === "MIXED" || s === "NHIEU THUE SUAT" || s === "NHIỀU THUẾ SUẤT") return "mixed"
-  if (s === "KCT" || s === "KKKNT" || s === "KHONG CHIU THUE") return "KCT"
+  if (s === "KKKNT" || s.includes("KHONG KE KHAI") || s.includes("KHÔNG KÊ KHAI")) return "KKKNT"
+  if (s === "KCT" || s.includes("KHONG CHIU THUE") || s.includes("KHÔNG CHỊU THUẾ")) return "KCT"
   const numMatch = s.match(/^(\d+(?:\.\d+)?)\s*%?$/)
-  if (numMatch) return `${numMatch[1]}%`
+  if (numMatch) {
+    const n = Number(numMatch[1])
+    return Number.isInteger(n) ? `${n}%` : `${n}%`
+  }
   return s
 }
 
@@ -72,6 +76,9 @@ export function normalizeCrmInvoicePayload(payload: CrmInvoicePayload): Normaliz
     throw new Error(`Hóa đơn T-CRM "${crmInvoiceId}" thiếu tên khách hàng (customerName).`)
   }
 
+  const currencyCode = (payload.currencyCode || "VND").trim().toUpperCase()
+  const roundAmt = (val: number) => (currencyCode === "VND" ? Math.round(val) : Math.round(val * 100) / 100)
+
   const headerRateFallback =
     payload.vatRateCode && String(payload.vatRateCode).trim().toLowerCase() !== "mixed"
       ? payload.vatRateCode
@@ -82,17 +89,17 @@ export function normalizeCrmInvoicePayload(payload: CrmInvoicePayload): Normaliz
     const unitPrice = ln.unitPrice !== undefined && Number.isFinite(Number(ln.unitPrice)) ? Number(ln.unitPrice) : 0
     const preTax =
       ln.preTaxAmount !== undefined && Number.isFinite(Number(ln.preTaxAmount))
-        ? Math.round(Number(ln.preTaxAmount))
-        : Math.round(qty * unitPrice)
+        ? roundAmt(Number(ln.preTaxAmount))
+        : roundAmt(qty * unitPrice)
     const vatRate = normalizeVatRateCode(ln.vatRate ?? headerRateFallback)
     const vatAmount =
       ln.vatAmount !== undefined && Number.isFinite(Number(ln.vatAmount))
-        ? Math.round(Number(ln.vatAmount))
-        : Math.round(preTax * parseVatRateFraction(vatRate))
+        ? roundAmt(Number(ln.vatAmount))
+        : roundAmt(preTax * parseVatRateFraction(vatRate))
     const amount =
       ln.amount !== undefined && Number.isFinite(Number(ln.amount))
-        ? Math.round(Number(ln.amount))
-        : preTax + vatAmount
+        ? roundAmt(Number(ln.amount))
+        : roundAmt(preTax + vatAmount)
     return {
       index: idx + 1,
       nature: 1,
@@ -108,16 +115,16 @@ export function normalizeCrmInvoicePayload(payload: CrmInvoicePayload): Normaliz
     }
   })
 
-  const sumLinePreTax = lines.reduce((s, l) => s + l.preTaxAmount, 0)
-  const sumLineVat = lines.reduce((s, l) => s + (l.vatAmount ?? 0), 0)
-  const sumLineTotal = lines.reduce((s, l) => s + l.amount, 0)
+  const sumLinePreTax = roundAmt(lines.reduce((s, l) => s + l.preTaxAmount, 0))
+  const sumLineVat = roundAmt(lines.reduce((s, l) => s + (l.vatAmount ?? 0), 0))
+  const sumLineTotal = roundAmt(lines.reduce((s, l) => s + l.amount, 0))
 
   const preTaxAmount =
     payload.preTaxAmount !== undefined && Number.isFinite(Number(payload.preTaxAmount))
-      ? Math.round(Number(payload.preTaxAmount))
+      ? roundAmt(Number(payload.preTaxAmount))
       : lines.length > 0
         ? sumLinePreTax
-        : Math.round(Number(payload.totalAmount ?? 0))
+        : roundAmt(Number(payload.totalAmount ?? 0))
 
   const distinctLineRates = new Set(
     lines
@@ -133,17 +140,17 @@ export function normalizeCrmInvoicePayload(payload: CrmInvoicePayload): Normaliz
 
   const vatAmount =
     payload.vatAmount !== undefined && Number.isFinite(Number(payload.vatAmount))
-      ? Math.round(Number(payload.vatAmount))
+      ? roundAmt(Number(payload.vatAmount))
       : lines.length > 0
         ? sumLineVat
-        : Math.round(preTaxAmount * parseVatRateFraction(vatRateCode))
+        : roundAmt(preTaxAmount * parseVatRateFraction(vatRateCode))
 
   const totalAmount =
     payload.totalAmount !== undefined && Number.isFinite(Number(payload.totalAmount))
-      ? Math.round(Number(payload.totalAmount))
+      ? roundAmt(Number(payload.totalAmount))
       : lines.length > 0 && sumLineTotal > 0
         ? sumLineTotal
-        : preTaxAmount + vatAmount
+        : roundAmt(preTaxAmount + vatAmount)
 
   if (totalAmount < 0 || preTaxAmount < 0 || vatAmount < 0) {
     throw new Error(`Số tiền hóa đơn T-CRM "${crmInvoiceId}" không hợp lệ (âm).`)
@@ -253,9 +260,11 @@ export async function fetchCrmInvoicesFromLocalhost(params: {
         const rec = raw as unknown as Record<string, unknown>
         const rawLines = Array.isArray(rec.lines)
           ? rec.lines
-          : Array.isArray(rec.lineItems)
-            ? rec.lineItems
-            : undefined
+          : Array.isArray(rec.items)
+            ? rec.items
+            : Array.isArray(rec.lineItems)
+              ? rec.lineItems
+              : undefined
         const mappedLines = rawLines?.map((item) => {
           const ln = item as Record<string, unknown>
           return {

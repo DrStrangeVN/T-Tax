@@ -707,7 +707,7 @@ function resolveTxVatBuckets(
       if (ln.vatAmount !== undefined && ln.vatAmount !== null && Number.isFinite(Number(ln.vatAmount))) {
         lineVat = Math.round(Number(ln.vatAmount) * fx)
       } else if (ln.amount !== undefined && ln.amount !== null && Number.isFinite(Number(ln.amount))) {
-        lineVat = Math.max(0, Math.round((Number(ln.amount) - rawPre) * fx))
+        lineVat = Math.round((Number(ln.amount) - rawPre) * fx)
       } else {
         lineVat = Math.round(linePre * vatBucketFraction(bucket))
       }
@@ -719,6 +719,14 @@ function resolveTxVatBuckets(
       const grouped = new Map<VatBucket, { preTax: number; vat: number }>()
       let sumPre = 0
       let sumVat = 0
+      let rawSumPre = 0
+      let rawSumVat = 0
+      for (const ln of lines) {
+        const rp = Number(ln.preTaxAmount ?? 0)
+        if (Number.isFinite(rp)) rawSumPre += rp
+        const rv = ln.vatAmount !== undefined && ln.vatAmount !== null ? Number(ln.vatAmount) : NaN
+        if (Number.isFinite(rv)) rawSumVat += rv
+      }
       for (const item of lineBuckets) {
         sumPre += item.preTax
         sumVat += item.vat
@@ -727,19 +735,23 @@ function resolveTxVatBuckets(
         prev.vat += item.vat
         grouped.set(item.bucket, prev)
       }
-      if (grouped.size > 0 && (sumPre > 0 || sumVat > 0 || (headerPreTax === 0 && headerVat === 0))) {
+      if (grouped.size > 0 && (sumPre !== 0 || sumVat !== 0 || (headerPreTax === 0 && headerVat === 0))) {
         const entries = [...grouped.entries()].map(([bucket, vals]) => ({ bucket, preTax: vals.preTax, vat: vals.vat }))
-        // Reconcile minor FX/rounding drift (<= max(10, lines.length * 2) VND) into the largest bucket so totals stay exact
-        const tolerance = Math.max(10, lines.length * 2)
+        // Reconcile minor FX/rounding drift into the largest-magnitude bucket so 01/GTGT totals match header exactly
+        const fxScale = Math.max(2, Math.abs(fx))
+        const rawPreClose = Math.abs(Number(tx.preTaxAmount || 0) - rawSumPre) <= Math.max(1, lines.length)
+        const rawVatClose = Math.abs(Number(tx.vatAmount || 0) - rawSumVat) <= Math.max(1, lines.length)
+        const preTolerance = rawPreClose ? Math.max(10, Math.ceil(lines.length * fxScale)) : Math.max(10, lines.length * 2)
+        const vatTolerance = rawVatClose ? Math.max(10, Math.ceil(lines.length * fxScale)) : Math.max(10, lines.length * 2)
         const preDiff = headerPreTax - sumPre
         const vatDiff = headerVat - sumVat
         if (entries.length > 0 && (preDiff !== 0 || vatDiff !== 0)) {
           let largestIdx = 0
           for (let i = 1; i < entries.length; i++) {
-            if (entries[i]!.preTax > entries[largestIdx]!.preTax) largestIdx = i
+            if (Math.abs(entries[i]!.preTax) > Math.abs(entries[largestIdx]!.preTax)) largestIdx = i
           }
-          if (Math.abs(preDiff) <= tolerance) entries[largestIdx]!.preTax += preDiff
-          if (Math.abs(vatDiff) <= tolerance) entries[largestIdx]!.vat += vatDiff
+          if (Math.abs(preDiff) <= preTolerance) entries[largestIdx]!.preTax += preDiff
+          if (Math.abs(vatDiff) <= vatTolerance) entries[largestIdx]!.vat += vatDiff
         }
         return entries
       }

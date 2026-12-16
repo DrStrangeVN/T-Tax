@@ -14,10 +14,13 @@ import {
   computeHkdDeclaration01Cnkd,
   computeMonthlyPit,
   computePitDeclaration05,
+  computeVatDeclaration01,
   CrossFormatSecretCodec,
   DEFAULT_VN_LEGAL_RULES,
   downloadGdtInvoiceXmlZip,
   isLegalRuleExpired,
+  normalizeCrmInvoicePayload,
+  normalizeVatRateCode,
   queryGdtInvoices,
   renderHtkk01CnkdXml,
   renderHtkk05TncnXml,
@@ -1323,7 +1326,7 @@ describe("Wave 3 Review Hardening — Security, Bundled VN CAs, Real T-CRM Schem
               totalAmount: 54_000_000,
               paymentMethod: "TM/CK",
               status: "published",
-              lineItems: [
+              items: [
                 {
                   itemCode: "SVC-CRM",
                   itemName: "Triển khai phần mềm CRM",
@@ -1363,6 +1366,8 @@ describe("Wave 3 Review Hardening — Security, Bundled VN CAs, Real T-CRM Schem
       expect(txs.rows[0]!.preTaxAmount).toBe(50_000_000)
       expect(txs.rows[0]!.vatAmount).toBe(4_000_000)
       expect(txs.rows[0]!.totalAmount).toBe(54_000_000)
+      expect(txs.rows[0]!.vatRateCode).toBe("8%")
+      expect(JSON.parse(txs.rows[0]!.itemsJson)).toHaveLength(1)
 
       // Concurrent receiveCrmInvoice race test: 5 parallel calls with same crmInvoiceId -> only 1 tx created!
       const racePayload = {
@@ -1482,6 +1487,84 @@ describe("Wave 3 Review Hardening — Security, Bundled VN CAs, Real T-CRM Schem
       expect(vatAll.ct31Sales5VatVnd).toBe(500_000)
       expect(vatAll.ct34TotalSalesPreTaxVnd).toBe(49_000_000)
       expect(vatAll.ct35TotalSalesVatVnd).toBe(3_300_000)
+
+      // 3) KKKNT must stay distinct from KCT (routes to [32a], never [26])
+      expect(normalizeVatRateCode("KKKNT")).toBe("KKKNT")
+      expect(normalizeVatRateCode("KCT")).toBe("KCT")
+      await svc.receiveCrmInvoice(ws.id, {
+        crmInvoiceId: "einv-mixed-kct-kkknt",
+        customerName: "Công ty KCT + KKKNT",
+        issuedAt: "2026-08-22",
+        preTaxAmount: 9_000_000,
+        vatAmount: 0,
+        totalAmount: 9_000_000,
+        lines: [
+          { name: "Dịch vụ KCT", preTaxAmount: 3_000_000, vatRate: "KCT", vatAmount: 0, amount: 3_000_000 },
+          { name: "Thu hộ KKKNT", preTaxAmount: 6_000_000, vatRate: "KKKNT", vatAmount: 0, amount: 6_000_000 }
+        ]
+      })
+      const vatWithKkknt = svc.getVatDeclaration01(ws.id, { dateFrom: "2026-07-01", dateTo: "2026-09-30" })
+      expect(vatWithKkknt.ct26SalesExemptVnd).toBe(7_000_000) // 4M + 3M
+      expect(vatWithKkknt.ct32aSalesNoDeclareVnd).toBe(6_000_000)
+
+      // 4) Negative mixed-VAT credit note allocates accurately into 8% & 10% (never collapses into KHAC)
+      const creditReport = computeVatDeclaration01({
+        workspaceName: "Credit Test",
+        workspaceTaxCode: "0318889999",
+        periodLabel: "Q3/2026",
+        transactions: [
+          {
+            direction: "output",
+            preTaxAmount: -10_000_000,
+            vatAmount: -900_000,
+            totalAmount: -10_900_000,
+            vatRateCode: "mixed",
+            itemsJson: JSON.stringify([
+              { preTaxAmount: -5_000_000, vatRate: "8%", vatAmount: -400_000, amount: -5_400_000 },
+              { preTaxAmount: -5_000_000, vatRate: "10%", vatAmount: -500_000, amount: -5_500_000 }
+            ])
+          }
+        ]
+      })
+      expect(creditReport.sales8ReducedPreTaxVnd).toBe(-5_000_000)
+      expect(creditReport.sales8ReducedVatVnd).toBe(-400_000)
+      expect(creditReport.sales10OnlyPreTaxVnd).toBe(-5_000_000)
+      expect(creditReport.sales10OnlyVatVnd).toBe(-500_000)
+      expect(creditReport.byRate.find((r) => r.vatRate === "KHAC")).toBeUndefined()
+
+      // 5) USD fractional mixed-VAT invoice preserves cents in crm-bridge & reconciles FX cleanly in 01/GTGT
+      const usdNorm = normalizeCrmInvoicePayload({
+        crmInvoiceId: "USD-MIX-001",
+        customerName: "Global Client LLC",
+        currencyCode: "USD",
+        lines: [
+          { name: "Svc 8%", quantity: 1, unitPrice: 100.5, preTaxAmount: 100.5, vatRate: "8%", vatAmount: 8.04, amount: 108.54 },
+          { name: "Svc 10%", quantity: 1, unitPrice: 200.5, preTaxAmount: 200.5, vatRate: "10%", vatAmount: 20.05, amount: 220.55 }
+        ]
+      })
+      expect(usdNorm.preTaxAmount).toBe(301)
+      expect(usdNorm.vatAmount).toBe(28.09)
+      expect(usdNorm.vatRateCode).toBe("mixed")
+      const usdReport = computeVatDeclaration01({
+        workspaceName: "USD Test",
+        workspaceTaxCode: "0318889999",
+        periodLabel: "Q3/2026",
+        transactions: [
+          {
+            direction: "output",
+            preTaxAmount: usdNorm.preTaxAmount,
+            vatAmount: usdNorm.vatAmount,
+            totalAmount: usdNorm.totalAmount,
+            fxRateDecimal: "25432.5",
+            vatRateCode: usdNorm.vatRateCode,
+            itemsJson: JSON.stringify(usdNorm.items)
+          }
+        ]
+      })
+      expect(usdReport.ct34TotalSalesPreTaxVnd).toBe(Math.round(301 * 25432.5))
+      expect(usdReport.ct35TotalSalesVatVnd).toBe(Math.round(28.09 * 25432.5))
+      expect(usdReport.sales8ReducedPreTaxVnd).toBe(Math.round(100.5 * 25432.5))
+      expect(usdReport.sales10OnlyPreTaxVnd).toBe(usdReport.ct34TotalSalesPreTaxVnd - usdReport.sales8ReducedPreTaxVnd)
     } finally {
       conn.close()
       rmSync(dir, { recursive: true, force: true })

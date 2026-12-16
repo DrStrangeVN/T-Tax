@@ -9,6 +9,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync
 } from "node:fs"
@@ -44,9 +45,16 @@ export function resolveCanonicalHomeDir(): string {
   return homedir()
 }
 
+function expandCanonicalPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === "~") return resolveCanonicalHomeDir()
+  if (trimmed.startsWith("~/")) return join(resolveCanonicalHomeDir(), trimmed.slice(2))
+  return resolve(trimmed)
+}
+
 export function resolveTHubMcpTokensPath(env: NodeJS.ProcessEnv = process.env): string | null {
   const explicit = env.THUB_MCP_TOKENS_PATH?.trim()
-  if (explicit) return resolve(explicit)
+  if (explicit) return expandCanonicalPath(explicit)
   if (
     env.TTAX_USER_DATA_DIR?.trim() ||
     env.TTAX_DATA_DIR?.trim() ||
@@ -60,8 +68,69 @@ export function resolveTHubMcpTokensPath(env: NodeJS.ProcessEnv = process.env): 
   return join(resolveCanonicalHomeDir(), "Library", "Application Support", "T-Hub", "mcp-tokens.json")
 }
 
+const SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4))
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(SLEEP_VIEW, 0, 0, Math.max(1, ms))
+}
+
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ESRCH"
+  }
+}
+
+function acquireTokensLock(lockPath: string, timeoutMs = 2500): boolean {
+  const deadline = Date.now() + timeoutMs
+  while (true) {
+    let lfd: number | null = null
+    try {
+      lfd = openSync(lockPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
+      fchmodSync(lfd, 0o600)
+      writeFileSync(lfd, `${process.pid} ${Math.floor(Date.now() / 1000)}\n`, "ascii")
+      closeSync(lfd)
+      return true
+    } catch (err) {
+      if (lfd !== null) {
+        try {
+          closeSync(lfd)
+        } catch {
+          // ignore
+        }
+      }
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") return false
+      try {
+        const st = statSync(lockPath)
+        const ageMs = Date.now() - st.mtimeMs
+        let stale = ageMs > 10_000
+        if (!stale && ageMs > 250) {
+          const content = readFileSync(lockPath, "ascii").trim().split(/\s+/)
+          const ownerPid = Number(content[0])
+          if (isPidDead(ownerPid)) stale = true
+        }
+        if (stale) {
+          try {
+            unlinkSync(lockPath)
+          } catch {
+            // ignore race
+          }
+          continue
+        }
+      } catch {
+        continue
+      }
+      if (Date.now() >= deadline) return false
+      sleepSyncMs(8)
+    }
+  }
+}
+
 /**
- * Atomically upserts an app's active MCP bearer token into T-Hub's `mcp-tokens.json` with `0600` permissions.
+ * Atomically upserts an app's active MCP bearer token into T-Hub's `mcp-tokens.json` with cross-process lock & `0600` permissions.
  * Skips mutating the real user file during isolated test modes unless `THUB_MCP_TOKENS_PATH` or `tokensPath` is explicitly provided.
  */
 export function syncTHubMcpToken(
@@ -73,9 +142,9 @@ export function syncTHubMcpToken(
   const env = opts.env ?? process.env
   const explicitEnv = env.THUB_MCP_TOKENS_PATH?.trim()
   const target = opts.tokensPath
-    ? resolve(opts.tokensPath)
+    ? expandCanonicalPath(opts.tokensPath)
     : explicitEnv
-      ? resolve(explicitEnv)
+      ? expandCanonicalPath(explicitEnv)
       : opts.skipRealFile
         ? null
         : resolveTHubMcpTokensPath(env)
@@ -85,50 +154,62 @@ export function syncTHubMcpToken(
   const dir = dirname(target)
   mkdirSync(dir, { recursive: true })
 
-  let map: Record<string, string> = {}
+  const lockPath = `${target}.lock`
+  const acquired = acquireTokensLock(lockPath)
   try {
-    const raw = readFileSync(target, "utf8")
-    const parsed = JSON.parse(raw) as unknown
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof v === "string") map[k] = v
+    let map: Record<string, string> = {}
+    try {
+      const raw = readFileSync(target, "utf8")
+      const parsed = JSON.parse(raw) as unknown
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v === "string") map[k] = v
+        }
       }
+    } catch {
+      map = {}
     }
-  } catch {
-    map = {}
-  }
 
-  map[appId] = cleanToken
-  const sorted: Record<string, string> = {}
-  for (const k of Object.keys(map).sort()) sorted[k] = map[k]!
-  const payload = `${JSON.stringify(sorted, null, 2)}\n`
+    map[appId] = cleanToken
+    const sorted: Record<string, string> = {}
+    for (const k of Object.keys(map).sort()) sorted[k] = map[k]!
+    const payload = `${JSON.stringify(sorted, null, 2)}\n`
 
-  const tmpPath = join(dir, `.mcp-tokens.${process.pid}.${randomBytes(6).toString("hex")}.tmp`)
-  let fd: number | null = null
-  try {
-    fd = openSync(tmpPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
-    fchmodSync(fd, 0o600)
-    writeFileSync(fd, payload, "utf8")
-    closeSync(fd)
-    fd = null
-    chmodSync(tmpPath, 0o600)
-    renameSync(tmpPath, target)
-    chmodSync(target, 0o600)
-    return target
-  } catch (err) {
-    if (fd !== null) {
+    const tmpPath = join(dir, `.mcp-tokens.${process.pid}.${randomBytes(6).toString("hex")}.tmp`)
+    let fd: number | null = null
+    try {
+      fd = openSync(tmpPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
+      fchmodSync(fd, 0o600)
+      writeFileSync(fd, payload, "utf8")
+      closeSync(fd)
+      fd = null
+      chmodSync(tmpPath, 0o600)
+      renameSync(tmpPath, target)
+      chmodSync(target, 0o600)
+      return target
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          closeSync(fd)
+        } catch {
+          // ignore
+        }
+      }
       try {
-        closeSync(fd)
+        unlinkSync(tmpPath)
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+  } finally {
+    if (acquired) {
+      try {
+        unlinkSync(lockPath)
       } catch {
         // ignore
       }
     }
-    try {
-      unlinkSync(tmpPath)
-    } catch {
-      // ignore
-    }
-    throw err
   }
 }
 
@@ -242,6 +323,7 @@ export class TTaxLocalMcpHttpHost {
   private recentLogs: McpHostStatus["recentLogs"] = []
   private defaultWorkspaceId?: string
   private readonly syncToTHub: boolean
+  private startedWithEphemeralPort = false
 
   constructor(
     private readonly service: TTaxService,
@@ -274,7 +356,7 @@ export class TTaxLocalMcpHttpHost {
 
   rotateToken(): string {
     this.bearerToken = `ttax_${randomBytes(18).toString("hex")}`
-    if (this.httpServer?.listening || process.env.THUB_MCP_TOKENS_PATH?.trim()) {
+    if ((this.httpServer?.listening && !this.startedWithEphemeralPort) || process.env.THUB_MCP_TOKENS_PATH?.trim()) {
       this.maybeSyncTHubToken()
     }
     return this.bearerToken
@@ -298,6 +380,7 @@ export class TTaxLocalMcpHttpHost {
       await this.stop()
     }
     this.port = port
+    this.startedWithEphemeralPort = port === 0
 
     const webHandler = createTTaxWebMcpHandler(this.service, {
       // Dynamic getter: always reads live active workspace ID on every MCP request
