@@ -35,7 +35,8 @@ import {
   TTAX_MCP_PROMPTS_CATALOG,
   TTAX_MCP_RESOURCES_CATALOG,
   TTAX_MCP_TOOL_CATALOG,
-  TTAX_MCP_VERSION
+  TTAX_MCP_VERSION,
+  TTaxMuseRemoteStore
 } from "@t-tax/mcp"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -78,6 +79,7 @@ mkdirSync(DATA_DIR, { recursive: true })
 const conn = openTTaxDatabase(join(DATA_DIR, "ttax.db"))
 const vault = new VaultStorage(join(DATA_DIR, "vault"))
 const service = new TTaxService(conn.db, conn.sqlite, vault)
+const webMuseRemote = new TTaxMuseRemoteStore()
 let activeWorkspaceId = service.ensureWorkspace().id
 
 const secretCodec = new CrossFormatSecretCodec({
@@ -746,6 +748,16 @@ app.post("/api/rpc", async (c) => {
           requestCount: webMcpRequestCount,
           recentLogs: webMcpRecentLogs
         })
+      case "getMuseMcpStatus":
+        return c.json(webMuseRemote.getStatusSnapshot(PORT, args[0] === true))
+      case "updateMuseMcpConfig": {
+        const patch = (args[0] as { enabled?: boolean; permission?: "read_only" | "safe_control" | "full" }) ?? {}
+        webMuseRemote.updateConfig(patch)
+        return c.json(webMuseRemote.getStatusSnapshot(PORT, false))
+      }
+      case "rotateMuseMcpToken":
+        webMuseRemote.rotateToken()
+        return c.json(webMuseRemote.getStatusSnapshot(PORT, true))
       case "invokeBuiltInMcpTool":
         return c.json(
           await invokeBuiltInMcpTool(

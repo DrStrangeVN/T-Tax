@@ -19,6 +19,14 @@ export {
   type WebMcpHandlerOptions
 } from "./http-host.js"
 export {
+  classifyTTaxToolTier,
+  MUSE_CONFIG_FILENAME,
+  MUSE_TOKEN_FILENAME,
+  resolveTTaxDefaultSecurityDir,
+  TTaxMuseRemoteStore,
+  type MuseRemoteConfig
+} from "./muse-remote.js"
+export {
   testExternalMcpServer,
   callExternalMcpTool,
   buildCopilotExternalMcpTools,

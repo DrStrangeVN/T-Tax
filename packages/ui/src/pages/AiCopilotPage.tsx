@@ -19,6 +19,9 @@ import {
   CheckCircle2,
   AlertTriangle,
   Clock,
+  Eye,
+  EyeOff,
+  Globe,
   Paperclip,
   Image as ImageIcon,
   X,
@@ -33,6 +36,8 @@ import type {
   ExternalMcpServerConfig,
   LLMProviderType,
   McpHostStatus,
+  MuseMcpStatus,
+  MusePermissionTier,
   TaxAuditReport,
   WorkspaceDTO
 } from "@t-tax/core/browser"
@@ -181,6 +186,9 @@ export function AiCopilotPage({
   // MCP Hub state
   const [mcpCatalog, setMcpCatalog] = useState<Awaited<ReturnType<typeof transport.getMcpCatalog>> | null>(null)
   const [mcpStatus, setMcpStatus] = useState<McpHostStatus | null>(null)
+  const [museStatus, setMuseStatus] = useState<MuseMcpStatus | null>(null)
+  const [museRevealedToken, setMuseRevealedToken] = useState<string | null>(null)
+  const [museBusy, setMuseBusy] = useState(false)
   const [mcpPort, setMcpPort] = useState("54847")
   const [mcpBusy, setMcpBusy] = useState(false)
   const [setupClient, setSetupClient] = useState<SetupClientTab>("claude_desktop")
@@ -278,15 +286,17 @@ export function AiCopilotPage({
   }, [workspace.id, forecastMonths, transport])
 
   const loadMcp = useCallback(async () => {
-    const [cat, st, exts] = await Promise.all([
+    const [cat, st, exts, muse] = await Promise.all([
       transport.getMcpCatalog(),
       transport.getMcpHostStatus(),
-      transport.listExternalMcpServers(workspace.id)
+      transport.listExternalMcpServers(workspace.id),
+      transport.getMuseMcpStatus(false).catch(() => null)
     ])
     setMcpCatalog(cat)
     setMcpStatus(st)
     setMcpPort(String(st.port || 54847))
     setExtServers(exts)
+    if (muse) setMuseStatus(muse)
   }, [workspace.id, transport])
 
   useEffect(() => {
@@ -1245,6 +1255,169 @@ export function AiCopilotPage({
               </pre>
             </div>
           </div>
+
+          {/* Section 1.5: Muse Remote MCP Control Card (Tailscale) */}
+          {museStatus && (
+            <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[13.5px] font-bold flex items-center gap-1.5">
+                    <Globe size={14} className="text-[var(--cyan)]" />
+                    <span>Muse Remote MCP (Tailscale Serve)</span>
+                  </h3>
+                  <p className="text-[11.5px] text-[var(--muted)]">
+                    Bảo vệ nghiêm ngặt Host/Origin allowlist, Bearer 256-bit (0600) và phân quyền 3 cấp ({museStatus.allowedToolCount}/{museStatus.totalToolCount} tools).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={museBusy}
+                  onClick={async () => {
+                    setMuseBusy(true)
+                    try {
+                      const next = await transport.updateMuseMcpConfig({ enabled: !museStatus.remoteEnabled })
+                      setMuseStatus(next)
+                      onToast(next.remoteEnabled ? "Đã bật Muse Remote MCP." : "Đã tạm dừng Muse Remote MCP.", "ok")
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : "Lỗi cập nhật Muse Remote MCP", "err")
+                    } finally {
+                      setMuseBusy(false)
+                    }
+                  }}
+                  className={`gb ${museStatus.remoteEnabled ? "gb-p" : ""}`}
+                >
+                  <span>{museStatus.remoteEnabled ? "Remote: BẬT" : "Remote: TẮT"}</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="seg">
+                  {(
+                    [
+                      { id: "read_only", label: "Read Only" },
+                      { id: "safe_control", label: "Safe Control" },
+                      { id: "full", label: "Full Access" }
+                    ] as Array<{ id: MusePermissionTier; label: string }>
+                  ).map((tier) => (
+                    <button
+                      key={tier.id}
+                      type="button"
+                      disabled={museBusy}
+                      className={museStatus.permission === tier.id ? "on" : ""}
+                      onClick={async () => {
+                        if (museStatus.permission === tier.id) return
+                        setMuseBusy(true)
+                        try {
+                          const next = await transport.updateMuseMcpConfig({ permission: tier.id })
+                          setMuseStatus(next)
+                          onToast(`Đã chuyển quyền Muse Remote MCP sang ${tier.label} (${next.allowedToolCount}/${next.totalToolCount} tools).`, "ok")
+                        } catch (err) {
+                          onToast(err instanceof Error ? err.message : "Lỗi đổi quyền Muse Remote MCP", "err")
+                        } finally {
+                          setMuseBusy(false)
+                        }
+                      }}
+                    >
+                      {tier.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[11px] font-mono text-[var(--dim)]">
+                  {museStatus.localMuseEndpoint}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-[var(--muted)]">Muse Remote Bearer Token (0600)</div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      readOnly
+                      value={museRevealedToken ?? museStatus.maskedToken}
+                      className="flex-1 h-9 px-2.5 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] font-mono text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      disabled={museBusy}
+                      className="gb"
+                      title={museRevealedToken ? "Ẩn Token" : "Hiện Token"}
+                      onClick={async () => {
+                        if (museRevealedToken) {
+                          setMuseRevealedToken(null)
+                          return
+                        }
+                        setMuseBusy(true)
+                        try {
+                          const revealed = await transport.getMuseMcpStatus(true)
+                          setMuseStatus(revealed)
+                          setMuseRevealedToken(revealed.token ?? null)
+                        } finally {
+                          setMuseBusy(false)
+                        }
+                      }}
+                    >
+                      {museRevealedToken ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={museBusy}
+                      className="gb"
+                      title="Sao chép Muse Bearer Token"
+                      onClick={async () => {
+                        let tok = museRevealedToken
+                        if (!tok) {
+                          const revealed = await transport.getMuseMcpStatus(true)
+                          setMuseStatus(revealed)
+                          tok = revealed.token ?? null
+                        }
+                        if (tok) await copyText("muse-tok", tok)
+                      }}
+                    >
+                      {copiedKey === "muse-tok" ? <Check size={13} /> : <Copy size={13} />}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={museBusy}
+                      className="gb"
+                      title="Xoay mới Muse Bearer Token"
+                      onClick={async () => {
+                        setMuseBusy(true)
+                        try {
+                          const rotated = await transport.rotateMuseMcpToken()
+                          setMuseStatus(rotated)
+                          setMuseRevealedToken(rotated.token ?? null)
+                          onToast("Đã xoay mới Muse Remote Bearer Token (0600).", "ok")
+                        } finally {
+                          setMuseBusy(false)
+                        }
+                      }}
+                    >
+                      <KeyRound size={13} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-[var(--muted)]">Tailscale Serve Command</div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      readOnly
+                      value={museStatus.tailscaleServeCommand}
+                      className="flex-1 h-9 px-2.5 rounded-[9px] bg-[var(--raised)] border border-[var(--line)] font-mono text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      className="gb"
+                      title="Sao chép lệnh tailscale serve"
+                      onClick={() => void copyText("muse-ts", museStatus.tailscaleServeCommand)}
+                    >
+                      {copiedKey === "muse-ts" ? <Check size={13} /> : <Copy size={13} />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Section 2: Interactive Live MCP Tool Playground */}
           <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-3">

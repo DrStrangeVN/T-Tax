@@ -929,6 +929,12 @@ export function registerIpcHandlers(params: {
         })
         return mcpHost.getStatus()
       }
+      case "getMuseMcpStatus":
+        return mcpHost.getMuseStatus(args[0] === true)
+      case "updateMuseMcpConfig":
+        return mcpHost.updateMuseConfig((args[0] as { enabled?: boolean; permission?: "read_only" | "safe_control" | "full" }) ?? {})
+      case "rotateMuseMcpToken":
+        return mcpHost.rotateMuseToken()
       case "invokeBuiltInMcpTool":
         return invokeBuiltInMcpTool(
           service,

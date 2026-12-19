@@ -28,6 +28,8 @@ import type {
   LLMProviderType,
   LineItemDTO,
   McpHostStatus,
+  MuseMcpStatus,
+  MusePermissionTier,
   Muse2ApiDiscoveryResult,
   OpeningBalanceRow,
   OutgoingInvoiceTemplateData,
@@ -547,6 +549,9 @@ export interface TTaxTransport {
   startMcpHost: (port?: number) => Promise<McpHostStatus>
   stopMcpHost: () => Promise<McpHostStatus>
   rotateMcpToken: () => Promise<McpHostStatus>
+  getMuseMcpStatus: (reveal?: boolean) => Promise<MuseMcpStatus>
+  updateMuseMcpConfig: (patch: { enabled?: boolean; permission?: MusePermissionTier }) => Promise<MuseMcpStatus>
+  rotateMuseMcpToken: () => Promise<MuseMcpStatus>
   invokeBuiltInMcpTool: (
     workspaceId: string,
     toolName: string,
@@ -861,6 +866,9 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     startMcpHost: (port) => post("/rpc", { method: "startMcpHost", args: [port] }),
     stopMcpHost: () => post("/rpc", { method: "stopMcpHost", args: [] }),
     rotateMcpToken: () => post("/rpc", { method: "rotateMcpToken", args: [] }),
+    getMuseMcpStatus: (reveal = false) => post("/rpc", { method: "getMuseMcpStatus", args: [reveal] }),
+    updateMuseMcpConfig: (patch) => post("/rpc", { method: "updateMuseMcpConfig", args: [patch] }),
+    rotateMuseMcpToken: () => post("/rpc", { method: "rotateMuseMcpToken", args: [] }),
     invokeBuiltInMcpTool: (wsId, toolName, args) =>
       post("/rpc", { method: "invokeBuiltInMcpTool", args: [wsId, toolName, args] }),
     listExternalMcpServers: (wsId) => post("/rpc", { method: "listExternalMcpServers", args: [wsId] }),

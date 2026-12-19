@@ -500,6 +500,25 @@ export interface ExternalMcpServerConfig {
   lastError?: string
 }
 
+export type MusePermissionTier = "read_only" | "safe_control" | "full"
+
+export interface MuseMcpStatus {
+  appSlug: string
+  serverName: string
+  port: number
+  remoteEnabled: boolean
+  permission: MusePermissionTier
+  maskedToken: string
+  tokenStorage: "env" | "file_0600"
+  totalToolCount: number
+  allowedToolCount: number
+  allowedToolNames: string[]
+  localMuseEndpoint: string
+  tailscalePath: string
+  tailscaleServeCommand: string
+  token?: string
+}
+
 export interface McpHostStatus {
   running: boolean
   host: string

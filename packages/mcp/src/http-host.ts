@@ -1,5 +1,5 @@
-import { createServer as createHttpServer, type Server as HttpServer } from "node:http"
-import { randomBytes, timingSafeEqual } from "node:crypto"
+import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http"
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import {
   chmodSync,
   closeSync,
@@ -19,9 +19,10 @@ import {
 import { homedir, userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { performance } from "node:perf_hooks"
-import { createMcpHandler } from "@modelcontextprotocol/server"
+import { Client } from "@modelcontextprotocol/client"
+import { createMcpHandler, InMemoryTransport } from "@modelcontextprotocol/server"
 import { toNodeHandler } from "@modelcontextprotocol/node"
-import type { McpHostStatus } from "@t-tax/core"
+import type { McpHostStatus, MuseMcpStatus, MusePermissionTier } from "@t-tax/core"
 import type { TTaxService } from "@t-tax/db"
 import {
   createTTaxMcpServer,
@@ -29,6 +30,19 @@ import {
   TTAX_MCP_VERSION,
   type TTaxMcpServerOptions
 } from "./server.js"
+import {
+  classifyTTaxToolTier,
+  hasRemoteProxyHeaders,
+  isAllowedLoopbackHost,
+  isAllowedLoopbackOrigin,
+  isAllowedRemoteHost,
+  isAllowedRemoteOrigin,
+  isAllowedTailscaleHost,
+  isValidPermissionTier,
+  tierAllows,
+  TTaxMuseRemoteStore,
+  verifyBearerHeader
+} from "./muse-remote.js"
 
 /** Canonical EcosystemRegistry MCP port for T-Tax (aligned with TCoreKit / T-Hub) */
 export const DEFAULT_TTAX_MCP_PORT = 54847
@@ -360,16 +374,37 @@ export class TTaxLocalMcpHttpHost {
   private defaultWorkspaceId?: string
   private readonly syncToTHub: boolean
   private startedWithEphemeralPort = false
+  private readonly museRemote: TTaxMuseRemoteStore
+  private readonly museSessions = new Set<string>()
 
   constructor(
     private readonly service: TTaxService,
     initialToken?: string,
     initialPort?: number,
-    opts?: { syncToTHub?: boolean }
+    opts?: { syncToTHub?: boolean; securityDir?: string; museStore?: TTaxMuseRemoteStore }
   ) {
     this.bearerToken = initialToken || `ttax_${randomBytes(18).toString("hex")}`
     this.port = initialPort ?? resolveDefaultMcpPort()
     this.syncToTHub = opts?.syncToTHub !== false
+    this.museRemote = opts?.museStore ?? new TTaxMuseRemoteStore({ securityDir: opts?.securityDir })
+  }
+
+  getMuseStore(): TTaxMuseRemoteStore {
+    return this.museRemote
+  }
+
+  getMuseStatus(includeToken = false): MuseMcpStatus {
+    return this.museRemote.getStatusSnapshot(this.port, includeToken)
+  }
+
+  updateMuseConfig(patch: { enabled?: boolean; permission?: MusePermissionTier }): MuseMcpStatus {
+    this.museRemote.updateConfig(patch)
+    return this.getMuseStatus(false)
+  }
+
+  rotateMuseToken(): MuseMcpStatus {
+    this.museRemote.rotateToken()
+    return this.getMuseStatus(true)
   }
 
   private maybeSyncTHubToken(forceIfExplicitEnv = true): void {
@@ -410,6 +445,350 @@ export class TTaxLocalMcpHttpHost {
     }
   }
 
+  private museCorsHeaders(origin: string | undefined): Record<string, string> {
+    const headers: Record<string, string> = {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+    if (origin && isAllowedRemoteOrigin(origin)) {
+      headers["Access-Control-Allow-Origin"] = origin
+      headers.Vary = "Origin"
+      headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, Mcp-Session-Id"
+      headers["Access-Control-Allow-Methods"] = "POST, DELETE, OPTIONS"
+      headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id"
+    }
+    return headers
+  }
+
+  private loopbackCorsHeaders(origin: string | undefined): Record<string, string> {
+    const headers: Record<string, string> = {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+    if (origin && isAllowedLoopbackOrigin(origin)) {
+      headers["Access-Control-Allow-Origin"] = origin
+      headers.Vary = "Origin"
+      headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+      headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    }
+    return headers
+  }
+
+  private sendNoStoreJson(
+    res: ServerResponse,
+    status: number,
+    payload: unknown,
+    extraHeaders?: Record<string, string>
+  ): void {
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...(extraHeaders ?? {})
+    })
+    res.end(JSON.stringify(payload))
+  }
+
+  private isLoopbackManagementRequest(req: IncomingMessage): boolean {
+    if (!isAllowedLoopbackHost(req.headers.host)) return false
+    if (hasRemoteProxyHeaders(req.headers)) return false
+    const origin = req.headers.origin
+    if (origin && !isAllowedLoopbackOrigin(origin)) return false
+    return true
+  }
+
+  private async readBodyJson(req: IncomingMessage): Promise<unknown> {
+    const chunks: Buffer[] = []
+    let total = 0
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += buf.length
+      if (total > 8 * 1024 * 1024) throw new Error("Payload too large")
+      chunks.push(buf)
+    }
+    const text = Buffer.concat(chunks).toString("utf8")
+    return text ? JSON.parse(text) : {}
+  }
+
+  private async handleMuseManagement(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (!this.isLoopbackManagementRequest(req)) {
+      this.sendNoStoreJson(res, 403, { error: "Forbidden: /v1/muse-mcp/* is strictly loopback-only" })
+      return
+    }
+    const cors = this.loopbackCorsHeaders(req.headers.origin)
+
+    if (url.pathname === "/v1/muse-mcp/status" && req.method === "GET") {
+      const reveal = url.searchParams.get("reveal") === "1" || url.searchParams.get("reveal") === "true"
+      this.sendNoStoreJson(res, 200, this.getMuseStatus(reveal), cors)
+      return
+    }
+
+    if (url.pathname === "/v1/muse-mcp/config" && req.method === "POST") {
+      let body: Record<string, unknown>
+      try {
+        const parsed = await this.readBodyJson(req)
+        body = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {}
+      } catch {
+        this.sendNoStoreJson(res, 400, { error: "Invalid JSON body" }, cors)
+        return
+      }
+      const patch: { enabled?: boolean; permission?: MusePermissionTier } = {}
+      if (typeof body.enabled === "boolean") patch.enabled = body.enabled
+      else if (typeof body.remoteEnabled === "boolean") patch.enabled = body.remoteEnabled
+      if (body.permission !== undefined) {
+        if (!isValidPermissionTier(body.permission)) {
+          this.sendNoStoreJson(
+            res,
+            400,
+            { error: "Invalid permission tier (expected read_only, safe_control, or full)" },
+            cors
+          )
+          return
+        }
+        patch.permission = body.permission
+      }
+      this.sendNoStoreJson(res, 200, this.updateMuseConfig(patch), cors)
+      return
+    }
+
+    if (url.pathname === "/v1/muse-mcp/rotate-token" && req.method === "POST") {
+      this.sendNoStoreJson(res, 200, this.rotateMuseToken(), cors)
+      return
+    }
+
+    this.sendNoStoreJson(res, 405, { error: "Method Not Allowed" }, { ...cors, Allow: "GET, POST" })
+  }
+
+  private async runWithInMemoryClient<T>(fn: (client: Client) => Promise<T>): Promise<T> {
+    const server = createTTaxMcpServer(this.service, {
+      defaultWorkspaceId: () => this.defaultWorkspaceId,
+      onAuditLog: (entry) => {
+        this.requestCount += 1
+        this.recentLogs.unshift({ ts: new Date().toISOString(), ...entry })
+        if (this.recentLogs.length > 40) this.recentLogs.length = 40
+      }
+    })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: "t-tax-muse-remote", version: TTAX_MCP_VERSION })
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)])
+      return await fn(client)
+    } finally {
+      await client.close().catch(() => {})
+      await server.close().catch(() => {})
+    }
+  }
+
+  private async handleStrictMuseMcp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const cors = this.museCorsHeaders(req.headers.origin)
+
+    if (!isAllowedRemoteHost(req.headers.host)) {
+      this.sendNoStoreJson(res, 403, { error: "Forbidden: disallowed Host header" }, cors)
+      return
+    }
+    if (!isAllowedRemoteOrigin(req.headers.origin)) {
+      this.sendNoStoreJson(res, 403, { error: "Forbidden: disallowed Origin header" }, cors)
+      return
+    }
+    if (!verifyBearerHeader(req.headers.authorization, this.museRemote.revealToken())) {
+      this.sendNoStoreJson(
+        res,
+        401,
+        { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized: missing or invalid Bearer token" } },
+        { ...cors, "WWW-Authenticate": 'Bearer realm="t-tax-muse-mcp"' }
+      )
+      return
+    }
+    const cfg = this.museRemote.getConfig()
+    if (!cfg.enabled) {
+      this.sendNoStoreJson(
+        res,
+        403,
+        { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Muse Remote MCP is currently disabled" } },
+        cors
+      )
+      return
+    }
+
+    const method = req.method ?? "GET"
+    if (method === "GET") {
+      this.sendNoStoreJson(
+        res,
+        405,
+        { error: "Method Not Allowed: Streamable HTTP requires POST or DELETE" },
+        { ...cors, Allow: "POST, DELETE" }
+      )
+      return
+    }
+    if (method === "DELETE") {
+      const sid = req.headers["mcp-session-id"]
+      if (typeof sid === "string" && sid) this.museSessions.delete(sid)
+      res.writeHead(204, cors)
+      res.end()
+      return
+    }
+    if (method !== "POST") {
+      this.sendNoStoreJson(res, 405, { error: "Method Not Allowed" }, { ...cors, Allow: "POST, DELETE" })
+      return
+    }
+
+    let body: unknown
+    try {
+      body = await this.readBodyJson(req)
+    } catch {
+      this.sendNoStoreJson(
+        res,
+        400,
+        { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON payload" } },
+        cors
+      )
+      return
+    }
+
+    let createdSessionId: string | undefined
+
+    const handleOne = async (
+      rawMsg: unknown
+    ): Promise<{ status: number; payload: Record<string, unknown> } | null> => {
+      if (!rawMsg || typeof rawMsg !== "object") {
+        return {
+          status: 400,
+          payload: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC request" } }
+        }
+      }
+      const msg = rawMsg as { id?: string | number | null; method?: string; params?: Record<string, unknown> }
+      const rpcMethod = msg.method ?? ""
+
+      if (msg.id === undefined && rpcMethod.startsWith("notifications/")) {
+        return null
+      }
+
+      if (rpcMethod === "initialize") {
+        createdSessionId = randomUUID()
+        this.museSessions.add(createdSessionId)
+        const requested = typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "2025-03-26"
+        return {
+          status: 200,
+          payload: {
+            jsonrpc: "2.0",
+            id: msg.id ?? null,
+            result: {
+              protocolVersion: requested,
+              capabilities: {
+                tools: { listChanged: false },
+                resources: { subscribe: false, listChanged: false },
+                prompts: { listChanged: false }
+              },
+              serverInfo: { name: "t-tax-mcp-server", version: TTAX_MCP_VERSION }
+            }
+          }
+        }
+      }
+
+      if (rpcMethod === "ping") {
+        return { status: 200, payload: { jsonrpc: "2.0", id: msg.id ?? null, result: {} } }
+      }
+
+      if (rpcMethod === "tools/list") {
+        const listed = await this.runWithInMemoryClient((c) => c.listTools())
+        const allowedTools = listed.tools.filter((t) => tierAllows(cfg.permission, classifyTTaxToolTier(t.name)))
+        return { status: 200, payload: { jsonrpc: "2.0", id: msg.id ?? null, result: { tools: allowedTools } } }
+      }
+
+      if (rpcMethod === "tools/call") {
+        const toolName = String(msg.params?.name ?? "")
+        const args = (msg.params?.arguments ?? {}) as Record<string, unknown>
+        const requiredTier = classifyTTaxToolTier(toolName)
+        if (!tierAllows(cfg.permission, requiredTier)) {
+          return {
+            status: 403,
+            payload: {
+              jsonrpc: "2.0",
+              id: msg.id ?? null,
+              error: {
+                code: -32003,
+                message: `Forbidden: tool "${toolName}" requires "${requiredTier}" permission (active tier: "${cfg.permission}")`
+              }
+            }
+          }
+        }
+        try {
+          const resTool = await this.runWithInMemoryClient((c) => c.callTool({ name: toolName, arguments: args }))
+          return { status: 200, payload: { jsonrpc: "2.0", id: msg.id ?? null, result: resTool } }
+        } catch (err) {
+          return {
+            status: 200,
+            payload: {
+              jsonrpc: "2.0",
+              id: msg.id ?? null,
+              error: { code: -32000, message: err instanceof Error ? err.message : String(err) }
+            }
+          }
+        }
+      }
+
+      if (rpcMethod === "resources/list") {
+        const result = await this.runWithInMemoryClient((c) => c.listResources())
+        return { status: 200, payload: { jsonrpc: "2.0", id: msg.id ?? null, result } }
+      }
+
+      if (rpcMethod === "resources/read") {
+        const uri = String(msg.params?.uri ?? "")
+        const result = await this.runWithInMemoryClient((c) => c.readResource({ uri }))
+        return { status: 200, payload: { jsonrpc: "2.0", id: msg.id ?? null, result } }
+      }
+
+      if (rpcMethod === "prompts/list") {
+        const result = await this.runWithInMemoryClient((c) => c.listPrompts())
+        return { status: 200, payload: { jsonrpc: "2.0", id: msg.id ?? null, result } }
+      }
+
+      if (rpcMethod === "prompts/get") {
+        const name = String(msg.params?.name ?? "")
+        const pArgs = (msg.params?.arguments ?? {}) as Record<string, string>
+        const result = await this.runWithInMemoryClient((c) => c.getPrompt({ name, arguments: pArgs }))
+        return { status: 200, payload: { jsonrpc: "2.0", id: msg.id ?? null, result } }
+      }
+
+      return {
+        status: 200,
+        payload: { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32601, message: `Method not found: ${rpcMethod}` } }
+      }
+    }
+
+    const extraHeaders = (): Record<string, string> => ({
+      ...cors,
+      ...(createdSessionId ? { "Mcp-Session-Id": createdSessionId } : {})
+    })
+
+    if (Array.isArray(body)) {
+      const results = (await Promise.all(body.map(handleOne))).filter(
+        (x): x is { status: number; payload: Record<string, unknown> } => x !== null
+      )
+      if (results.length === 0) {
+        res.writeHead(202, cors)
+        res.end()
+        return
+      }
+      const status = results.every((r) => r.status === 403) ? 403 : 200
+      this.sendNoStoreJson(
+        res,
+        status,
+        results.map((r) => r.payload),
+        extraHeaders()
+      )
+      return
+    }
+
+    const single = await handleOne(body)
+    if (!single) {
+      res.writeHead(202, cors)
+      res.end()
+      return
+    }
+    this.sendNoStoreJson(res, single.status, single.payload, extraHeaders())
+  }
+
   async start(port = this.port): Promise<McpHostStatus> {
     if (this.httpServer?.listening) {
       if (port === this.port) return this.getStatus()
@@ -435,16 +814,49 @@ export class TTaxLocalMcpHttpHost {
 
     await new Promise<void>((resolve, reject) => {
       const srv = createHttpServer((req, res) => {
-        const pathname = new URL(req.url || "/", `http://${this.host}:${this.port}`).pathname
+        const reqUrl = new URL(req.url || "/", `http://${this.host}:${this.port}`)
+        const pathname = reqUrl.pathname
+
+        if (req.method === "OPTIONS") {
+          if (pathname === "/muse/mcp" || pathname === "/muse/mcp/" || pathname === "/mcp" || pathname === "/mcp/") {
+            if (!isAllowedRemoteHost(req.headers.host) || !isAllowedRemoteOrigin(req.headers.origin)) {
+              this.sendNoStoreJson(res, 403, { error: "Forbidden: disallowed Host or Origin" })
+              return
+            }
+            res.writeHead(204, this.museCorsHeaders(req.headers.origin))
+            res.end()
+            return
+          }
+          if (pathname.startsWith("/v1/muse-mcp/")) {
+            if (!this.isLoopbackManagementRequest(req)) {
+              this.sendNoStoreJson(res, 403, { error: "Forbidden: /v1/muse-mcp/* is strictly loopback-only" })
+              return
+            }
+            res.writeHead(204, this.loopbackCorsHeaders(req.headers.origin))
+            res.end()
+            return
+          }
+        }
+
+        if (pathname.startsWith("/v1/muse-mcp/")) {
+          void this.handleMuseManagement(req, res, reqUrl)
+          return
+        }
+
+        if (pathname === "/muse/mcp" || pathname === "/muse/mcp/") {
+          void this.handleStrictMuseMcp(req, res)
+          return
+        }
+
         if (pathname === "/health") {
           // Enforce anti-DNS-rebinding Host validation on /health too
           const hostHeader = typeof req.headers.host === "string" ? req.headers.host : null
           if (!isAllowedLocalHost(hostHeader)) {
-            res.writeHead(403, { "Content-Type": "application/json" })
+            res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" })
             res.end(JSON.stringify({ error: "Forbidden host header" }))
             return
           }
-          res.writeHead(200, { "Content-Type": "application/json" })
+          res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" })
           res.end(
             JSON.stringify({
               ok: true,
@@ -453,17 +865,28 @@ export class TTaxLocalMcpHttpHost {
               version: TTAX_MCP_VERSION,
               port: this.port,
               tools: TTAX_MCP_TOOL_CATALOG.length,
+              museMcpUrl: `http://${this.host}:${this.port}/muse/mcp`,
               running: true
             })
           )
           return
         }
-        if (pathname !== "/mcp") {
-          res.writeHead(404, { "Content-Type": "application/json" })
-          res.end(JSON.stringify({ error: "Not found. Use /mcp for Streamable HTTP MCP." }))
+
+        if (pathname === "/mcp" || pathname === "/mcp/") {
+          if (!isAllowedRemoteHost(req.headers.host)) {
+            this.sendNoStoreJson(res, 403, { error: "Forbidden host header" })
+            return
+          }
+          if (isAllowedTailscaleHost(req.headers.host) || hasRemoteProxyHeaders(req.headers)) {
+            void this.handleStrictMuseMcp(req, res)
+            return
+          }
+          void nodeHandler(req, res)
           return
         }
-        void nodeHandler(req, res)
+
+        res.writeHead(404, { "Content-Type": "application/json", "Cache-Control": "no-store" })
+        res.end(JSON.stringify({ error: "Not found. Use /mcp or /muse/mcp for Streamable HTTP MCP." }))
       })
       srv.once("error", reject)
       srv.listen(this.port, this.host, () => {
@@ -481,6 +904,7 @@ export class TTaxLocalMcpHttpHost {
   }
 
   async stop(): Promise<McpHostStatus> {
+    this.museSessions.clear()
     if (!this.httpServer) return this.getStatus()
     const srv = this.httpServer
     this.httpServer = null
