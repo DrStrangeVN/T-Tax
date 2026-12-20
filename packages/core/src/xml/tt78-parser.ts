@@ -8,6 +8,7 @@ import type {
   VatBreakdownEntry
 } from "../types.js"
 import { decodeInvoiceSymbol } from "./symbol-decoder.js"
+import { tryBatchParseTT78XmlRs } from "../native/engine-rs.js"
 
 type XmlNode = Record<string, unknown>
 
@@ -231,7 +232,7 @@ export function extractTT78Xml(rawXml: string): ParsedEInvoice {
     getText(ttoan, "TgTCThue"),
     items.reduce((sum, it) => sum + (it.nature === 3 ? -Math.abs(it.preTaxAmount) : it.nature === 2 || it.nature === 4 ? 0 : it.preTaxAmount), 0), precision
   )
-  const totalDiscount = toNumber(getText(ttoan, "TgCKTMai"), 0, precision)
+  const totalDiscount = toNumber(getText(ttoan, "TTCKTMai") ?? getText(ttoan, "TgCKTMai"), 0, precision)
   const totalVat = toNumber(
     getText(ttoan, "TgTThue"),
     vatBreakdown.reduce((sum, v) => sum + v.vatAmount, 0), precision
@@ -291,4 +292,24 @@ export function extractTT78Xml(rawXml: string): ParsedEInvoice {
     rawSignatureXmlPresent,
     qrContent
   }
+}
+
+/**
+ * Parallel batch TT78/NĐ70 XML parser powered by Rust (`quick-xml` + `rayon`), falling back to JS parser if native binary is absent.
+ */
+export function batchExtractTT78Xml(
+  xmlList: string[]
+): Array<{ ok: boolean; parsed?: ParsedEInvoice; error?: string; engine: "rust" | "js" }> {
+  if (xmlList.length === 0) return []
+  const rsOut = tryBatchParseTT78XmlRs(xmlList)
+  if (rsOut) {
+    return rsOut.map((item) => ({ ...item, engine: "rust" as const }))
+  }
+  return xmlList.map((raw) => {
+    try {
+      return { ok: true, parsed: extractTT78Xml(raw), engine: "js" as const }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err), engine: "js" as const }
+    }
+  })
 }

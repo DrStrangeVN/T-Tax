@@ -10,6 +10,7 @@ import {
   type GlassIntensity,
   type LLMProviderConfig,
   type Muse2ApiDiscoveryResult,
+  type RustEngineStatus,
   type SmartRuleDTO,
   type ThemeMode,
   type WorkspaceDTO
@@ -110,7 +111,12 @@ export function SettingsPage({
   const [newField, setNewField] = useState({ code: "", name: "", type: "string", llmPrompt: "" })
   const [testingProvider, setTestingProvider] = useState<string | null>(null)
   const [museStatus, setMuseStatus] = useState<Muse2ApiDiscoveryResult | null>(null)
+  const [engineStatus, setEngineStatus] = useState<RustEngineStatus | null>(null)
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null)
+
+  useEffect(() => {
+    transport.getRustEngineStatus?.().then(setEngineStatus).catch(() => {})
+  }, [transport])
 
   useEffect(() => {
     if (openNewWsSignal && openNewWsSignal > 0) {
@@ -1050,7 +1056,34 @@ export function SettingsPage({
         )}
 
         {tab === "backup" && (
-          <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-5 space-y-4">
+          <div className="space-y-4">
+            <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[14px] font-semibold">Động cơ tăng tốc Rust (@t-tax/engine-rs)</h3>
+                  <p className="text-[12px] text-[var(--muted)] mt-0.5">
+                    Xử lý đa luồng XML TT78, xuất XLSX tốc độ cao, kết xuất PDF tiếng Việt gốc (không cần Chromium), dHash ảnh và ZIP SHA-256.
+                  </p>
+                </div>
+                <span className={`tag ${engineStatus?.loaded ? "tag-ok" : ""}`}>
+                  {engineStatus?.loaded
+                    ? `Hoạt động · v${engineStatus.version ?? "0.4.0"} (${engineStatus.platform}-${engineStatus.arch})`
+                    : "Chế độ dự phòng JS"}
+                </span>
+              </div>
+              {engineStatus?.features && engineStatus.features.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {engineStatus.features.map((f) => (
+                    <span key={f} className="tag font-mono text-[10.5px]">{f}</span>
+                  ))}
+                </div>
+              )}
+              {engineStatus?.error && (
+                <div className="text-[11.5px] text-[var(--amber)]">{engineStatus.error}</div>
+              )}
+            </div>
+
+            <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-5 space-y-4">
             <div>
               <h3 className="text-[14px] font-semibold">Sao lưu & Phục hồi Toàn bộ Workspace</h3>
               <p className="text-[12px] text-[var(--muted)] mt-1">
@@ -1083,6 +1116,7 @@ export function SettingsPage({
                 <Upload size={13.5} />
                 <span>Khôi phục từ tệp (.zip)</span>
               </button>
+            </div>
             </div>
           </div>
         )}

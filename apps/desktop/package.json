@@ -1,6 +1,6 @@
 {
   "name": "@t-tax/desktop",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "T-Tax — Vietnam AI Accounting & E-Invoice Desktop Suite (macOS & Windows)",
@@ -20,6 +20,7 @@
     "@napi-rs/canvas": "^1.2.0",
     "@t-tax/core": "workspace:*",
     "@t-tax/db": "workspace:*",
+    "@t-tax/engine-rs": "workspace:*",
     "@t-tax/mcp": "workspace:*",
     "@t-tax/ui": "workspace:*",
     "better-sqlite3": "^13.2.0",

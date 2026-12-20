@@ -223,6 +223,9 @@ importers:
       '@t-tax/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@t-tax/engine-rs':
+        specifier: workspace:*
+        version: link:../../packages/engine-rs
       '@t-tax/mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
@@ -357,6 +360,9 @@ importers:
       '@napi-rs/canvas':
         specifier: ^1.2.0
         version: 1.2.0
+      '@t-tax/engine-rs':
+        specifier: workspace:*
+        version: link:../engine-rs
       ai:
         specifier: ^7.0.181
         version: 7.0.181(zod@4.6.7)
@@ -431,6 +437,8 @@ importers:
       drizzle-kit:
         specifier: ^0.31.11
         version: 0.31.11
+
+  packages/engine-rs: {}
 
   packages/mcp:
     dependencies:

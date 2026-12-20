@@ -84,6 +84,8 @@ export function runLedgerTaxAudit(params: {
   transactions: AuditTxInput[]
   counterparties: AuditCounterpartyInput[]
   nonCashThresholdVnd?: number
+  inventoryBenchmarks?: Array<{ itemCode?: string; itemName: string; avgUnitCostVnd: number }>
+  lineItemsByTxId?: Record<string, Array<{ code?: string; name: string; unitPrice?: string | number; preTaxAmount: number }>>
 }): TaxAuditReport {
   const anomalies: TaxAuditAnomaly[] = []
   const txs = params.transactions
@@ -168,7 +170,9 @@ export function runLedgerTaxAudit(params: {
   const vendorAmounts = new Map<string, AuditTxInput[]>()
   const vendorCategories = new Map<string, Map<string, AuditTxInput[]>>()
   const sameDayCashBuckets = new Map<string, AuditTxInput[]>()
+  const sameDaySplitSuspectBuckets = new Map<string, AuditTxInput[]>()
   const tomorrowIso = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)
+  const vnFixedHolidays = new Set(["01-01", "04-30", "05-01", "09-02"])
 
   for (const tx of txs) {
     const vnd = txVnd(tx)
@@ -219,6 +223,45 @@ export function runLedgerTaxAudit(params: {
           arr.push(tx)
           sameDayCashBuckets.set(dayKey, arr)
         }
+      }
+    } else if (
+      tx.direction === "input" &&
+      (!tx.paymentMethod || !tx.paymentMethod.trim()) &&
+      tx.paymentStatus !== "paid" &&
+      vnd > 0 &&
+      vnd < threshold &&
+      isValidDocumentDate(issued)
+    ) {
+      const vKey = (tx.merchantTaxCode ?? "").trim() || normText(tx.merchant)
+      if (vKey) {
+        const dayKey = `${issued}|${vKey}`
+        const arr = sameDaySplitSuspectBuckets.get(dayKey) ?? []
+        arr.push(tx)
+        sameDaySplitSuspectBuckets.set(dayKey, arr)
+      }
+    }
+
+    // Weekend or fixed Vietnam public holiday input invoice check (high-value awareness)
+    if (tx.direction === "input" && vnd >= 5_000_000 && isValidDocumentDate(issued)) {
+      const dt = new Date(`${issued.slice(0, 10)}T00:00:00Z`)
+      const dow = dt.getUTCDay()
+      const mmdd = issued.slice(5, 10)
+      if (dow === 0 || dow === 6 || vnFixedHolidays.has(mmdd)) {
+        const reason = vnFixedHolidays.has(mmdd) ? `ngày lễ ${mmdd}` : dow === 0 ? "Chủ Nhật" : "Thứ Bảy"
+        anomalies.push({
+          id: `holiday-${tx.id}`,
+          code: "WEEKEND_OR_HOLIDAY_INVOICE",
+          severity: "info",
+          title: `Hóa đơn giá trị lớn lập vào ${reason} (${issued})`,
+          description: `HĐ ${tx.invoiceNumber || tx.name || tx.id} (${tx.merchant || "NCC"}) trị giá ${vnd.toLocaleString("vi-VN")} đ lập vào ${reason}. Thanh tra thuế thường lưu ý chứng từ dịch vụ/vận chuyển lập ngày nghỉ.`,
+          recommendation: "Đảm bảo lưu đủ biên bản giao nhận/xác nhận dịch vụ và chứng từ thanh toán ngân hàng để giải trình khi cần.",
+          transactionIds: [tx.id],
+          merchant: tx.merchant ?? undefined,
+          merchantTaxCode: tx.merchantTaxCode ?? undefined,
+          vatAtRiskVnd: 0,
+          citAtRiskVnd: 0,
+          amountVnd: vnd
+        })
       }
     }
 
@@ -377,6 +420,75 @@ export function runLedgerTaxAudit(params: {
         citAtRiskVnd: citRisk,
         amountVnd: combinedTotal
       })
+    }
+  }
+
+  // 3c. Same-day near-threshold split suspect (unspecified payment method, individual < threshold, combined >= threshold)
+  for (const [, bucket] of sameDaySplitSuspectBuckets) {
+    if (bucket.length < 2) continue
+    const sample = bucket[0]!
+    const issued = sample.issuedAt ?? ""
+    const threshold = resolveNonCashThresholdVnd(issued, params.nonCashThresholdVnd)
+    const combinedTotal = bucket.reduce((s, t) => s + txVnd(t), 0)
+    if (combinedTotal >= threshold) {
+      anomalies.push({
+        id: `near-split-${issued}-${sample.id}`,
+        code: "NEAR_THRESHOLD_SPLIT_SUSPECT",
+        severity: "high",
+        title: `Nghi vấn tách hóa đơn sát ngưỡng ${threshold.toLocaleString("vi-VN")} đ (${bucket.length} HĐ)`,
+        description: `Có ${bucket.length} HĐ mua vào từ "${sample.merchant || sample.merchantTaxCode}" ngày ${issued} chưa ghi rõ hình thức thanh toán, tổng ${combinedTotal.toLocaleString("vi-VN")} đ ≥ ngưỡng ${threshold.toLocaleString("vi-VN")} đ.`,
+        recommendation: "Xác nhận phương thức thanh toán và gắn chứng từ chuyển khoản ngân hàng nếu có để bảo vệ khấu trừ VAT.",
+        transactionIds: bucket.map((t) => t.id),
+        merchant: sample.merchant ?? undefined,
+        merchantTaxCode: sample.merchantTaxCode ?? undefined,
+        vatAtRiskVnd: bucket.reduce((s, t) => s + Math.round(Number(t.vatAmount ?? 0)), 0),
+        citAtRiskVnd: 0,
+        amountVnd: combinedTotal
+      })
+    }
+  }
+
+  // 3d. Optional inventory unit price deviation (>40% vs historical weighted-average cost)
+  if (params.inventoryBenchmarks?.length && params.lineItemsByTxId) {
+    const benchByCode = new Map<string, number>()
+    const benchByName = new Map<string, number>()
+    for (const b of params.inventoryBenchmarks) {
+      if (b.avgUnitCostVnd > 0) {
+        if (b.itemCode) benchByCode.set(b.itemCode.trim().toUpperCase(), b.avgUnitCostVnd)
+        benchByName.set(normText(b.itemName), b.avgUnitCostVnd)
+      }
+    }
+    for (const tx of txs) {
+      if (tx.direction !== "input") continue
+      const items = params.lineItemsByTxId[tx.id]
+      if (!items?.length) continue
+      for (const it of items) {
+        const lineTotal = Math.round(Number(it.preTaxAmount ?? 0))
+        if (lineTotal < 2_000_000) continue
+        const unitPrice = Number(String(it.unitPrice ?? "").replace(/,/g, ""))
+        if (!Number.isFinite(unitPrice) || unitPrice <= 0) continue
+        const bench =
+          (it.code ? benchByCode.get(it.code.trim().toUpperCase()) : undefined) ??
+          benchByName.get(normText(it.name))
+        if (!bench || bench <= 0) continue
+        const ratio = Math.abs(unitPrice - bench) / bench
+        if (ratio > 0.4) {
+          anomalies.push({
+            id: `inv-dev-${tx.id}-${normText(it.name).slice(0, 12)}`,
+            code: "INVENTORY_UNIT_PRICE_DEVIATION",
+            severity: "medium",
+            title: `Đơn giá "${it.name}" lệch ${Math.round(ratio * 100)}% so với giá vốn bình quân`,
+            description: `HĐ ${tx.invoiceNumber || tx.id}: đơn giá mua ${Math.round(unitPrice).toLocaleString("vi-VN")} đ so với bình quân kho ${Math.round(bench).toLocaleString("vi-VN")} đ.`,
+            recommendation: "Kiểm tra biến động giá thị trường, nhầm đơn vị tính (thùng/cái) hoặc hóa đơn điều chỉnh.",
+            transactionIds: [tx.id],
+            merchant: tx.merchant ?? undefined,
+            merchantTaxCode: tx.merchantTaxCode ?? undefined,
+            vatAtRiskVnd: 0,
+            citAtRiskVnd: 0,
+            amountVnd: lineTotal
+          })
+        }
+      }
     }
   }
 

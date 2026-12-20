@@ -38,3 +38,8 @@ export * from "./accounting/non-cash-threshold.js"
 
 export * from "./ai/document-text.js"
 export * from "./ai/resilience.js"
+export * from "./native/engine-rs.js"
+export * from "./export/pdf-native.js"
+export * from "./export/audit-defense-pack.js"
+export * from "./accounting/htkk-validator.js"
+export * from "./accounting/bank-sync.js"

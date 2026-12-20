@@ -434,7 +434,7 @@ describe("T-Tax Unified Muse Remote MCP Standard", () => {
         body: JSON.stringify({ jsonrpc: "2.0", id: 26, method: "tools/list", params: {} })
       })
       const fullTools = listFull.json<{ result: { tools: Array<{ name: string }> } }>().result.tools.map((t) => t.name)
-      expect(fullTools.length).toBe(26)
+      expect(fullTools.length).toBe(29)
       expect(fullTools).toContain("ttax_create_journal_voucher")
 
       const callFullOk = await rawRequest({
@@ -488,7 +488,7 @@ describe("T-Tax Unified Muse Remote MCP Standard", () => {
       await localClient.connect(localTransport)
       try {
         const listed = await localClient.listTools()
-        expect(listed.tools.length).toBe(26)
+        expect(listed.tools.length).toBe(29)
       } finally {
         await localClient.close()
       }

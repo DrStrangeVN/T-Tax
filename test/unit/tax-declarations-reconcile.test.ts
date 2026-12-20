@@ -145,8 +145,8 @@ describe("T-Tax 0.3.0: 03/TNDN CIT, 01/CNKD HKD, GDT 3-Way Reconcile, Smart Bank
       expect(wb.worksheets.map((s) => s.name)).toEqual(["03-TNDN Quyet toan", "Bang ke B4 Loai tru"])
 
       // MCP v0.3.0 tool invocation
-      expect(TTAX_MCP_VERSION).toBe("0.3.0")
-      expect(TTAX_MCP_TOOL_CATALOG.length).toBe(26)
+      expect(TTAX_MCP_VERSION).toBe("0.4.0")
+      expect(TTAX_MCP_TOOL_CATALOG.length).toBe(29)
       const mcpCit = await invokeBuiltInMcpTool(svc, ws.id, "ttax_get_cit_declaration_03", {
         date_from: "2026-01-01",
         date_to: "2026-12-31",

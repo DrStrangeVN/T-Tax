@@ -23,6 +23,7 @@ import type {
   BankRowIntent,
   HkdDeclaration01CnkdReport,
   HkdTaxSectorCode,
+  HtkkValidationReport,
   OpeningBalanceRow,
   TrialBalanceRow,
   UiPreferences,
@@ -31,6 +32,7 @@ import type {
 } from "@t-tax/core"
 import { HKD_TAX_SECTORS } from "@t-tax/core/browser"
 import { useTransport, fileToPayload } from "../transport/client.js"
+import { BankSyncCard } from "../components/BankSyncCard.js"
 import { MoneyInput } from "../components/MoneyInput.js"
 import { formatDateVi, formatMoney } from "../utils/format.js"
 import { ArApAgingTab, FixedAssetsTab } from "./AccountingAdvancedTabs.js"
@@ -315,6 +317,9 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
   selectedStmtIdRef.current = selectedStmtId
   const [txMatchSearch, setTxMatchSearch] = useState("")
   const [customBankAccount, setCustomBankAccount] = useState("334")
+  const [htkkValidation, setHtkkValidation] = useState<HtkkValidationReport | null>(null)
+  const [validatingHtkk, setValidatingHtkk] = useState(false)
+  const [exportingPack, setExportingPack] = useState(false)
 
   const [showOpeningModal, setShowOpeningModal] = useState(false)
   const [openingDraft, setOpeningDraft] = useState<OpeningBalanceRow[]>([])
@@ -965,6 +970,64 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
             )}
             {tab === "vat" && (
               <>
+                {transport.validateHtkkDeclaration && (
+                  <button
+                    type="button"
+                    disabled={validatingHtkk}
+                    onClick={async () => {
+                      setValidatingHtkk(true)
+                      try {
+                        const report = await transport.validateHtkkDeclaration!(workspace.id, "01/GTGT", {
+                          ...range,
+                          priorCarryForwardVnd: Math.max(0, Math.round(priorVatCarryInput || 0)),
+                          ct37AdjustDecreaseVnd: Math.max(0, Math.round(vatAdjust37Input || 0)),
+                          ct38AdjustIncreaseVnd: Math.max(0, Math.round(vatAdjust38Input || 0)),
+                          autoExcludeNonCashFromCt25: vatExcludeNonCash
+                        })
+                        setHtkkValidation(report)
+                        onToast(
+                          report.valid
+                            ? `HTKK 5.x 01/GTGT hợp lệ (${report.warnings.length} cảnh báo).`
+                            : `HTKK 5.x 01/GTGT có ${report.errors.length} lỗi cần xử lý.`,
+                          report.valid ? "ok" : "warn"
+                        )
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : "Lỗi kiểm tra HTKK 5.x", "err")
+                      } finally {
+                        setValidatingHtkk(false)
+                      }
+                    }}
+                    className="gb"
+                    title="Kiểm tra cấu trúc XML, MST, kỳ kê khai và bất biến số học theo chuẩn HTKK 5.x"
+                  >
+                    <ShieldCheck size={13} />
+                    <span>{validatingHtkk ? "Đang kiểm..." : "Kiểm tra HTKK 5.x"}</span>
+                  </button>
+                )}
+                {transport.exportAuditDefensePack && (
+                  <button
+                    type="button"
+                    disabled={exportingPack}
+                    onClick={async () => {
+                      setExportingPack(true)
+                      try {
+                        const res = await transport.exportAuditDefensePack!(workspace.id, range)
+                        if (!res.canceled && res.savedPath) {
+                          onToast(`Đã xuất bộ hồ sơ giải trình (${res.entryCount ?? 0} mục): ${res.savedPath}`, "ok")
+                        }
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : "Lỗi xuất hồ sơ giải trình ZIP", "err")
+                      } finally {
+                        setExportingPack(false)
+                      }
+                    }}
+                    className="gb"
+                    title="Đóng gói trọn bộ PDF mục lục + XLSX bảng kê + tệp gốc + SHA256SUMS.txt"
+                  >
+                    <Download size={13} />
+                    <span>{exportingPack ? "Đang gói..." : "Hồ sơ giải trình ZIP"}</span>
+                  </button>
+                )}
                 <button type="button" onClick={() => void handleExportVat01Xml()} className="gb hl" title="Xuất tệp XML Tờ khai 01/GTGT nạp thẳng phần mềm HTKK">
                   <Download size={13} />
                   <span>XML 01/GTGT (HTKK)</span>
@@ -1186,6 +1249,36 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
 
         {tab === "vat" && (
           <div className="flex-1 overflow-y-auto space-y-4">
+            {htkkValidation && (
+              <div
+                className={`rounded-[12px] border px-4 py-3 text-[12px] space-y-1.5 ${
+                  htkkValidation.valid
+                    ? "border-emerald-500/40 bg-emerald-500/10"
+                    : "border-rose-500/40 bg-rose-500/10"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    Kết quả kiểm tra HTKK 5.x ({htkkValidation.formCode}):{" "}
+                    {htkkValidation.valid ? "Hợp lệ sẵn sàng nộp" : `Phát hiện ${htkkValidation.errors.length} lỗi`}
+                    {htkkValidation.warnings.length > 0 ? ` · ${htkkValidation.warnings.length} cảnh báo` : ""}
+                  </span>
+                  <button type="button" onClick={() => setHtkkValidation(null)} className="w-6 h-6 rounded-full grid place-items-center hover:bg-[var(--hover)]">
+                    <X size={13} />
+                  </button>
+                </div>
+                {htkkValidation.errors.map((e, i) => (
+                  <div key={`${e.code}-${i}`} className="text-[11.5px] text-[var(--rose)]">
+                    • [{e.field}] {e.message}
+                  </div>
+                ))}
+                {htkkValidation.warnings.map((w, i) => (
+                  <div key={`${w.code}-${i}`} className="text-[11.5px] text-[var(--amber)]">
+                    • [{w.field}] {w.message}
+                  </div>
+                ))}
+              </div>
+            )}
             {/* Official Vietnam VAT Return Form 01/GTGT Live Summary */}
             {vatReport && (
               <div className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)] p-4 space-y-3">
@@ -1688,6 +1781,11 @@ export function AccountingPage({ workspace, initialTab, openNewVoucherSignal, on
 
         {tab === "bank" && (
           <div className="flex-1 min-h-0 flex flex-col gap-3">
+            <BankSyncCard
+              workspaceId={workspace.id}
+              onSynced={() => void loadAll(true)}
+              onToast={onToast}
+            />
             <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
               <div className="flex flex-wrap items-center gap-2">
                 <select

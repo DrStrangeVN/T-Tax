@@ -5,7 +5,9 @@ import {
   adviseOnDocumentWithAi,
   analyzeDocumentHybrid,
   applyColumnMapping,
+  assembleAuditDefensePack,
   auditParsedEInvoice,
+  batchLookupVietnamTaxCodes,
   classifyBankRowIntent,
   computeArApAging,
   computeCashflowAnalytics,
@@ -14,11 +16,18 @@ import {
   computeHkdDeclaration01Cnkd,
   computeMonthlyPit,
   computePitDeclaration05,
+  computeReceiptDhash,
   computeVatDeclaration01,
   convertAmount,
+  dhashHammingDistance,
   fetchCrmInvoicesFromLocalhost,
   normalizeCrmInvoicePayload,
+  parseRiskBlacklistCsvOrJson,
+  pullBankTransactionsFromProvider,
+  renderNativeInvoicePdf,
   replayInventoryMovements,
+  resolveNonCashThresholdVnd,
+  validateHtkkXml,
   renderHtkk05TncnXml,
   exportAccountLedgerExcelBuffer,
   exportArApAgingExcelBuffer,
@@ -70,7 +79,13 @@ import {
   type AuditIssue,
   type BankDetails,
   type BankMatchItem,
+  type BankSyncConnectionConfig,
+  type BankSyncProvider,
   type BatchAnalyzeProgressEvent,
+  type NormalizedBankWebhookEvent,
+  type TaxRiskBlacklistEntry,
+  type HtkkFormCode,
+  type HtkkValidationReport,
   type CashJournalLineInput,
   type CashflowAnalytics,
   type CitDeclaration03Report,
@@ -513,6 +528,29 @@ export class TTaxService {
     const paired = pairXmlAndPdfFiles(unpacked)
     const createdFiles: Array<typeof schema.files.$inferSelect> = []
     const skippedDuplicates: string[] = []
+    const nearDuplicates: Array<{ fileId: string; filename: string; matchedFileId: string; matchedFilename: string; distance: number }> = []
+
+    // Preload existing image dHashes once for O(n) near-duplicate visual check
+    const existingDhashes: Array<{ id: string; filename: string; dhashHex: string }> = []
+    const hasImages = unpacked.some((u) => (u.mimetype || "").startsWith("image/"))
+    if (hasImages) {
+      const existingImgs = this.db
+        .select({ id: schema.files.id, filename: schema.files.filename, metadataJson: schema.files.metadataJson })
+        .from(schema.files)
+        .where(eq(schema.files.workspaceId, workspaceId))
+        .all()
+      for (const ef of existingImgs) {
+        if (!ef.metadataJson) continue
+        try {
+          const meta = JSON.parse(ef.metadataJson) as { dhash?: string }
+          if (typeof meta.dhash === "string" && meta.dhash.length === 16) {
+            existingDhashes.push({ id: ef.id, filename: ef.filename, dhashHex: meta.dhash })
+          }
+        } catch {
+          // ignore malformed metadata
+        }
+      }
+    }
 
     const saveSingle = (item: (typeof unpacked)[number], pairedFileId?: string) => {
       const dup = this.db
@@ -525,11 +563,57 @@ export class TTaxService {
         return dup
       }
 
+      let metaJson: string | null = null
+      if ((item.mimetype || "").startsWith("image/")) {
+        const dhashRes = computeReceiptDhash(item.buffer)
+        if (dhashRes) {
+          let bestMatch: { id: string; filename: string; distance: number } | null = null
+          for (const ex of existingDhashes) {
+            const dist = dhashHammingDistance(dhashRes.dhashHex, ex.dhashHex)
+            if (dist !== null && dist <= 6 && (!bestMatch || dist < bestMatch.distance)) {
+              bestMatch = { id: ex.id, filename: ex.filename, distance: dist }
+            }
+          }
+          metaJson = JSON.stringify({
+            dhash: dhashRes.dhashHex,
+            width: dhashRes.width,
+            height: dhashRes.height,
+            ...(bestMatch
+              ? {
+                  nearDuplicateOfFileId: bestMatch.id,
+                  nearDuplicateFilename: bestMatch.filename,
+                  nearDuplicateDistance: bestMatch.distance
+                }
+              : {})
+          })
+          if (bestMatch) {
+            nearDuplicates.push({
+              fileId: "",
+              filename: item.filename,
+              matchedFileId: bestMatch.id,
+              matchedFilename: bestMatch.filename,
+              distance: bestMatch.distance
+            })
+          }
+          existingDhashes.push({ id: item.sha256, filename: item.filename, dhashHex: dhashRes.dhashHex })
+        }
+      }
+
       const saved = this.vault.saveBuffer({
         workspaceId,
         filename: item.filename,
         buffer: item.buffer
       })
+
+      if (metaJson) {
+        // Patch placeholder fileId in nearDuplicates for the newly saved file
+        const lastNd = nearDuplicates[nearDuplicates.length - 1]
+        if (lastNd && lastNd.fileId === "" && lastNd.filename === item.filename) {
+          lastNd.fileId = saved.fileId
+        }
+        const lastEx = existingDhashes[existingDhashes.length - 1]
+        if (lastEx && lastEx.id === item.sha256) lastEx.id = saved.fileId
+      }
 
       this.db
         .insert(schema.files)
@@ -543,6 +627,7 @@ export class TTaxService {
           mimetype: item.mimetype,
           sizeBytes: saved.sizeBytes,
           source,
+          metadataJson: metaJson,
           pairedFileId: pairedFileId ?? null,
           isReviewed: Boolean(pairedFileId) // Companion PDF attached to XML does not clutter unsorted separately
         })
@@ -563,7 +648,7 @@ export class TTaxService {
       }
     }
 
-    return { createdFiles, skippedDuplicates }
+    return { createdFiles, skippedDuplicates, nearDuplicates }
   }
 
   listFiles(workspaceId: string, opts: { unreviewedOnly?: boolean } = {}) {
@@ -6584,6 +6669,573 @@ export class TTaxService {
     const next = this.listExternalMcpServers(workspaceId).filter((s) => s.id !== id)
     this.saveAppData(workspaceId, "mcp_servers", { servers: next })
     return next
+  }
+
+  // ===== Track 1: Batch Tax-Risk Scanner & Workspace Blacklist =====
+
+  getTaxRiskBlacklist(workspaceId: string): TaxRiskBlacklistEntry[] {
+    const data = this.getAppData<{ entries?: TaxRiskBlacklistEntry[] }>(workspaceId, "tax_risk_blacklist")
+    return Array.isArray(data.entries) ? data.entries : []
+  }
+
+  saveTaxRiskBlacklist(
+    workspaceId: string,
+    input: TaxRiskBlacklistEntry[] | string
+  ): TaxRiskBlacklistEntry[] {
+    const parsed = typeof input === "string" ? parseRiskBlacklistCsvOrJson(input) : input
+    const dedup = new Map<string, TaxRiskBlacklistEntry>()
+    for (const entry of parsed) {
+      const mst = entry.taxCode.trim()
+      if (!mst) continue
+      dedup.set(mst, {
+        taxCode: mst,
+        reason: entry.reason || "Danh sách MST rủi ro về thuế",
+        source: entry.source || "manual",
+        flaggedAt: entry.flaggedAt || new Date().toISOString()
+      })
+    }
+    const entries = [...dedup.values()]
+    this.saveAppData(workspaceId, "tax_risk_blacklist", { entries })
+    return entries
+  }
+
+  async scanWorkspaceTaxRisks(
+    workspaceId: string,
+    opts: {
+      dateFrom?: string
+      dateTo?: string
+      forceRefresh?: boolean
+      fetcher?: typeof lookupVietnamTaxCode
+    } = {}
+  ) {
+    const cps = this.db.select().from(schema.counterparties).where(eq(schema.counterparties.workspaceId, workspaceId)).all()
+    const conds = [eq(schema.transactions.workspaceId, workspaceId)]
+    if (opts.dateFrom) conds.push(gte(schema.transactions.issuedAt, opts.dateFrom))
+    if (opts.dateTo) conds.push(lte(schema.transactions.issuedAt, opts.dateTo))
+    const txs = this.db.select().from(schema.transactions).where(and(...conds)).all()
+
+    const mstSet = new Set<string>()
+    for (const cp of cps) if (cp.taxCode?.trim()) mstSet.add(cp.taxCode.trim())
+    for (const tx of txs) if (tx.merchantTaxCode?.trim()) mstSet.add(tx.merchantTaxCode.trim())
+
+    const existingCache = new Map<string, Awaited<ReturnType<typeof lookupVietnamTaxCode>>>()
+    if (!opts.forceRefresh) {
+      for (const cp of cps) {
+        if (cp.taxCode && cp.lastCheckedAt && cp.status && cp.status !== "unknown") {
+          existingCache.set(cp.taxCode.trim(), {
+            taxCode: cp.taxCode.trim(),
+            found: true,
+            name: cp.name,
+            shortName: cp.shortName ?? undefined,
+            address: cp.address ?? undefined,
+            status: cp.status as Awaited<ReturnType<typeof lookupVietnamTaxCode>>["status"],
+            source: "cache",
+            checkedAt: cp.lastCheckedAt
+          })
+        }
+      }
+    }
+
+    const blacklist = this.getTaxRiskBlacklist(workspaceId)
+    const resultsMap = await batchLookupVietnamTaxCodes([...mstSet], {
+      concurrency: 4,
+      cacheTtlHours: opts.forceRefresh ? 0 : 24,
+      existingCache,
+      blacklist,
+      fetcher: opts.fetcher
+    })
+
+    const cpByMst = new Map(cps.map((c) => [c.taxCode.trim(), c]))
+    let riskCount = 0
+    let closedCount = 0
+    let inactiveCount = 0
+    const results: Array<Awaited<ReturnType<typeof lookupVietnamTaxCode>>> = []
+
+    for (const [mst, res] of resultsMap) {
+      results.push(res)
+      if (res.status === "risk_flagged") riskCount++
+      if (res.status === "closed") closedCount++
+      if (res.status === "inactive") inactiveCount++
+
+      const existing = cpByMst.get(mst)
+      if (existing) {
+        this.db
+          .update(schema.counterparties)
+          .set({
+            status: res.status === "unknown" && existing.status !== "unknown" ? existing.status : res.status,
+            name: existing.name || res.name || mst,
+            shortName: existing.shortName ?? res.shortName ?? null,
+            address: existing.address ?? res.address ?? null,
+            lastCheckedAt: res.checkedAt,
+            riskNotes: res.status === "risk_flagged" ? res.address || "Trong danh sách MST rủi ro" : existing.riskNotes
+          })
+          .where(eq(schema.counterparties.id, existing.id))
+          .run()
+      } else if (res.found) {
+        this.db
+          .insert(schema.counterparties)
+          .values({
+            id: randomUUID(),
+            workspaceId,
+            taxCode: mst,
+            name: res.name || mst,
+            shortName: res.shortName ?? null,
+            address: res.address ?? null,
+            status: res.status,
+            lastCheckedAt: res.checkedAt,
+            riskNotes: res.status === "risk_flagged" ? res.address || "Trong danh sách MST rủi ro" : null
+          })
+          .onConflictDoNothing()
+          .run()
+      }
+
+      if (res.status !== "unknown") {
+        this.db
+          .update(schema.einvoiceRecords)
+          .set({ sellerRiskStatus: res.status })
+          .where(and(eq(schema.einvoiceRecords.workspaceId, workspaceId), eq(schema.einvoiceRecords.sellerTaxCode, mst)))
+          .run()
+      }
+    }
+
+    const updatedCps = this.db.select().from(schema.counterparties).where(eq(schema.counterparties.workspaceId, workspaceId)).all()
+    const auditReport = runLedgerTaxAudit({
+      transactions: txs,
+      counterparties: updatedCps.map((c) => ({ taxCode: c.taxCode, name: c.name, riskStatus: c.status })),
+      nonCashThresholdVnd: this.getNonCashThresholdOverride(workspaceId)
+    })
+
+    return {
+      checkedCount: results.length,
+      riskCount,
+      closedCount,
+      inactiveCount,
+      results,
+      auditReport
+    }
+  }
+
+  // ===== Track 2: Bank Sync Connections (SePay / Casso / PayOS) =====
+
+  getBankSyncConnections(
+    workspaceId: string,
+    opts: { decrypt?: (v: string) => string; maskSecrets?: boolean } = {}
+  ): BankSyncConnectionConfig[] {
+    const data = this.getAppData<{ connections?: BankSyncConnectionConfig[] }>(workspaceId, "bank_sync_connections")
+    const list = Array.isArray(data.connections) ? data.connections : []
+    return list.map((c) => {
+      if (opts.maskSecrets) {
+        return {
+          ...c,
+          apiKey: c.apiKey ? "••••••••" : "",
+          webhookSecret: c.webhookSecret ? "••••••••" : ""
+        }
+      }
+      if (opts.decrypt) {
+        return {
+          ...c,
+          apiKey: c.apiKey ? opts.decrypt(c.apiKey) : "",
+          webhookSecret: c.webhookSecret ? opts.decrypt(c.webhookSecret) : ""
+        }
+      }
+      return c
+    })
+  }
+
+  saveBankSyncConnections(
+    workspaceId: string,
+    incoming: BankSyncConnectionConfig[],
+    encrypt: (v: string) => string,
+    decrypt: (v: string) => string
+  ): BankSyncConnectionConfig[] {
+    const existing = this.getBankSyncConnections(workspaceId, { decrypt })
+    const existingMap = new Map(existing.map((c) => [c.id, c]))
+    const saved: BankSyncConnectionConfig[] = incoming.map((c) => {
+      const id = c.id || randomUUID()
+      const prev = existingMap.get(id) ?? existing.find((e) => e.provider === c.provider && (!c.accountNumber || e.accountNumber === c.accountNumber))
+      const apiKeyPlain = c.apiKey === "••••••••" ? prev?.apiKey ?? "" : (c.apiKey ?? "")
+      const secretPlain = c.webhookSecret === "••••••••" ? prev?.webhookSecret ?? "" : (c.webhookSecret ?? "")
+      return {
+        ...c,
+        id,
+        apiKey: apiKeyPlain ? encrypt(apiKeyPlain) : "",
+        webhookSecret: secretPlain ? encrypt(secretPlain) : "",
+        autoMatchThreshold: Math.max(0.5, Math.min(1, Number(c.autoMatchThreshold ?? 0.9)))
+      }
+    })
+    this.saveAppData(workspaceId, "bank_sync_connections", { connections: saved })
+    return this.getBankSyncConnections(workspaceId, { maskSecrets: true })
+  }
+
+  ingestBankSyncEvents(
+    workspaceId: string,
+    provider: BankSyncProvider,
+    events: NormalizedBankWebhookEvent[],
+    opts: { autoMatchThreshold?: number } = {}
+  ) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+    const threshold = Math.max(0.5, Math.min(1, opts.autoMatchThreshold ?? 0.9))
+
+    const existingRows = this.db
+      .select({ refNo: schema.bankStatements.refNo, txDate: schema.bankStatements.txDate, debitAmount: schema.bankStatements.debitAmount, creditAmount: schema.bankStatements.creditAmount })
+      .from(schema.bankStatements)
+      .where(eq(schema.bankStatements.workspaceId, workspaceId))
+      .all()
+    const seenKeys = new Set(
+      existingRows.map((r) => `${r.refNo ?? ""}|${r.txDate}|${r.debitAmount}|${r.creditAmount}`)
+    )
+
+    let inserted = 0
+    let skippedDuplicates = 0
+    let skippedLocked = 0
+    const insertedIds: Array<{ id: string; event: NormalizedBankWebhookEvent }> = []
+
+    for (const ev of events) {
+      if (ws.lockDate && ev.txDate <= ws.lockDate) {
+        skippedLocked++
+        continue
+      }
+      const key = `${ev.refNo}|${ev.txDate}|${ev.debitAmount}|${ev.creditAmount}`
+      if (seenKeys.has(key)) {
+        skippedDuplicates++
+        continue
+      }
+      seenKeys.add(key)
+      const id = randomUUID()
+      this.db
+        .insert(schema.bankStatements)
+        .values({
+          id,
+          workspaceId,
+          bankCode: ev.bankCode || provider.toUpperCase(),
+          accountNo: ev.accountNumber ?? null,
+          txDate: ev.txDate,
+          refNo: ev.refNo,
+          description: ev.description,
+          debitAmount: ev.debitAmount,
+          creditAmount: ev.creditAmount,
+          balanceAmount: ev.balanceAmount ?? null,
+          matchStatus: "unmatched"
+        })
+        .run()
+      inserted++
+      insertedIds.push({ id, event: ev })
+    }
+
+    // Run live auto-matching against workspace transactions
+    let autoMatched = 0
+    if (insertedIds.length > 0) {
+      const txCandidates = this.db
+        .select({
+          id: schema.transactions.id,
+          merchant: schema.transactions.merchant,
+          merchantTaxCode: schema.transactions.merchantTaxCode,
+          invoiceNumber: schema.transactions.invoiceNumber,
+          direction: schema.transactions.direction,
+          totalAmount: schema.transactions.totalAmount,
+          convertedTotalVnd: schema.transactions.convertedTotalVnd,
+          issuedAt: schema.transactions.issuedAt,
+          paymentStatus: schema.transactions.paymentStatus
+        })
+        .from(schema.transactions)
+        .where(eq(schema.transactions.workspaceId, workspaceId))
+        .all()
+        .map((t) => ({
+          id: t.id,
+          merchant: t.merchant,
+          merchantTaxCode: t.merchantTaxCode,
+          invoiceNumber: t.invoiceNumber,
+          direction: (t.direction === "output" ? "output" : "input") as "input" | "output",
+          totalAmount: t.convertedTotalVnd ?? t.totalAmount,
+          issuedAt: t.issuedAt,
+          paymentStatus: t.paymentStatus
+        }))
+
+      const suggestions = matchBankRowsToTransactions(
+        insertedIds.map((x) => ({
+          txDate: x.event.txDate,
+          refNo: x.event.refNo,
+          description: x.event.description,
+          debitAmount: x.event.debitAmount,
+          creditAmount: x.event.creditAmount,
+          balanceAmount: x.event.balanceAmount
+        })),
+        txCandidates
+      )
+
+      for (const sug of suggestions) {
+        const targetStmt = insertedIds[sug.bankRowIndex]
+        if (!targetStmt) continue
+        if (sug.confidence >= threshold && sug.transactionId && !sug.batchTransactionIds?.length) {
+          const matchedTx = txCandidates.find((t) => t.id === sug.transactionId)
+          if (matchedTx && (!ws.lockDate || !matchedTx.issuedAt || matchedTx.issuedAt > ws.lockDate)) {
+            this.db
+              .update(schema.bankStatements)
+              .set({
+                matchedTransactionId: sug.transactionId,
+                matchConfidence: sug.confidence,
+                matchStatus: "matched"
+              })
+              .where(eq(schema.bankStatements.id, targetStmt.id))
+              .run()
+            this.db
+              .insert(schema.bankStatementMatches)
+              .values({
+                id: randomUUID(),
+                workspaceId,
+                statementId: targetStmt.id,
+                transactionId: sug.transactionId,
+                allocatedAmountVnd: Math.max(targetStmt.event.debitAmount, targetStmt.event.creditAmount)
+              })
+              .run()
+            this.db
+              .update(schema.transactions)
+              .set({ paymentStatus: "paid", updatedAt: new Date().toISOString() })
+              .where(and(eq(schema.transactions.id, sug.transactionId), eq(schema.transactions.workspaceId, workspaceId)))
+              .run()
+            autoMatched++
+          }
+        } else {
+          this.db
+            .update(schema.bankStatements)
+            .set({
+              matchedTransactionId: sug.transactionId || null,
+              suggestedBatchTxIdsJson: sug.batchTransactionIds ? JSON.stringify(sug.batchTransactionIds) : null,
+              matchConfidence: sug.confidence,
+              matchStatus: "suggested"
+            })
+            .where(eq(schema.bankStatements.id, targetStmt.id))
+            .run()
+        }
+      }
+      return { inserted, skippedDuplicates, skippedLocked, autoMatched, suggestionsCount: suggestions.length }
+    }
+
+    return { inserted, skippedDuplicates, skippedLocked, autoMatched, suggestionsCount: 0 }
+  }
+
+  async syncBankConnectionNow(
+    workspaceId: string,
+    connectionId: string,
+    decrypt: (v: string) => string,
+    fetchImpl?: typeof fetch
+  ) {
+    const raw = this.getAppData<{ connections?: BankSyncConnectionConfig[] }>(workspaceId, "bank_sync_connections")
+    const list = Array.isArray(raw.connections) ? raw.connections : []
+    const target = list.find((c) => c.id === connectionId)
+    if (!target) throw new Error("Không tìm thấy cấu hình kết nối ngân hàng.")
+    const decryptedCfg: BankSyncConnectionConfig = {
+      ...target,
+      apiKey: target.apiKey ? decrypt(target.apiKey) : "",
+      webhookSecret: target.webhookSecret ? decrypt(target.webhookSecret) : ""
+    }
+    try {
+      const events = await pullBankTransactionsFromProvider(decryptedCfg, { fetchImpl })
+      const res = this.ingestBankSyncEvents(workspaceId, decryptedCfg.provider, events, {
+        autoMatchThreshold: decryptedCfg.autoMatchThreshold ?? 0.9
+      })
+      const updated = list.map((c) =>
+        c.id === connectionId ? { ...c, lastSyncAt: new Date().toISOString(), lastError: undefined } : c
+      )
+      this.saveAppData(workspaceId, "bank_sync_connections", { connections: updated })
+      return { ok: true, fetched: events.length, ...res }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const updated = list.map((c) => (c.id === connectionId ? { ...c, lastError: msg } : c))
+      this.saveAppData(workspaceId, "bank_sync_connections", { connections: updated })
+      throw err
+    }
+  }
+
+  // ===== Track 3: HTKK 5.x Validator & Audit Defense Pack 1-Click =====
+
+  validateHtkkDeclaration(
+    workspaceId: string,
+    formCode: HtkkFormCode,
+    opts: Record<string, unknown> = {}
+  ): HtkkValidationReport {
+    let xml = ""
+    if (formCode === "01/GTGT") {
+      xml = this.exportHtkk01GtgtXml(workspaceId, opts as Parameters<TTaxService["exportHtkk01GtgtXml"]>[1]).buffer.toString("utf8")
+    } else if (formCode === "03/TNDN") {
+      xml = this.exportHtkk03TndnXml(workspaceId, opts as Parameters<TTaxService["exportHtkk03TndnXml"]>[1]).buffer.toString("utf8")
+    } else if (formCode === "01/CNKD") {
+      xml = this.exportHtkk01CnkdXml(workspaceId, opts as Parameters<TTaxService["exportHtkk01CnkdXml"]>[1]).buffer.toString("utf8")
+    } else {
+      xml = this.exportHtkk05TncnXml(workspaceId, opts as Parameters<TTaxService["exportHtkk05TncnXml"]>[1]).buffer.toString("utf8")
+    }
+    return validateHtkkXml(xml, formCode)
+  }
+
+  async exportAuditDefensePack(
+    workspaceId: string,
+    opts: { dateFrom?: string; dateTo?: string; transactionIds?: string[] } = {}
+  ) {
+    const ws = this.db.select().from(schema.workspaces).where(eq(schema.workspaces.id, workspaceId)).get()
+    if (!ws) throw new Error("Workspace không tồn tại.")
+
+    const conds = [eq(schema.transactions.workspaceId, workspaceId)]
+    if (opts.dateFrom) conds.push(gte(schema.transactions.issuedAt, opts.dateFrom))
+    if (opts.dateTo) conds.push(lte(schema.transactions.issuedAt, opts.dateTo))
+    if (opts.transactionIds?.length) conds.push(inArray(schema.transactions.id, opts.transactionIds))
+
+    const txs = this.db
+      .select()
+      .from(schema.transactions)
+      .where(and(...conds))
+      .orderBy(asc(schema.transactions.issuedAt))
+      .all()
+
+    const cps = this.db.select().from(schema.counterparties).where(eq(schema.counterparties.workspaceId, workspaceId)).all()
+    const cpMap = new Map(cps.map((c) => [c.taxCode.trim(), c.status]))
+    const bankMatches = this.db.select().from(schema.bankStatementMatches).where(eq(schema.bankStatementMatches.workspaceId, workspaceId)).all()
+    const matchedTxIds = new Set(bankMatches.map((m) => m.transactionId))
+    const directMatchedStmts = this.db
+      .select({ matchedTransactionId: schema.bankStatements.matchedTransactionId })
+      .from(schema.bankStatements)
+      .where(and(eq(schema.bankStatements.workspaceId, workspaceId), eq(schema.bankStatements.matchStatus, "matched")))
+      .all()
+    for (const s of directMatchedStmts) if (s.matchedTransactionId) matchedTxIds.add(s.matchedTransactionId)
+
+    const wsFiles = this.db.select().from(schema.files).where(eq(schema.files.workspaceId, workspaceId)).all()
+    const fileMap = new Map(wsFiles.map((f) => [f.id, f]))
+    const einvs = this.db.select().from(schema.einvoiceRecords).where(eq(schema.einvoiceRecords.workspaceId, workspaceId)).all()
+    const einvByTxId = new Map(einvs.filter((e) => e.transactionId).map((e) => [e.transactionId!, e]))
+
+    const thresholdOverride = this.getNonCashThresholdOverride(workspaceId)
+    const auditReport = runLedgerTaxAudit({
+      transactions: txs,
+      counterparties: cps.map((c) => ({ taxCode: c.taxCode, name: c.name, riskStatus: c.status })),
+      nonCashThresholdVnd: thresholdOverride
+    })
+
+    const packRows = []
+    const extraFiles: Array<{ path: string; data: Buffer }> = []
+
+    for (let i = 0; i < txs.length; i++) {
+      const tx = txs[i]!
+      const totalVnd = Math.round(Number(tx.convertedTotalVnd ?? tx.totalAmount ?? 0))
+      const threshold = resolveNonCashThresholdVnd(tx.issuedAt ?? "", thresholdOverride)
+      const nonCashRequired = tx.direction === "input" && totalVnd >= threshold
+      const isBankMethod = /chuyển khoản|ck|bank|thẻ|card/i.test(tx.paymentMethod ?? "")
+      const hasBankProof = matchedTxIds.has(tx.id) || (tx.paymentStatus === "paid" && isBankMethod)
+      const safeDate = (tx.issuedAt || "undated").replace(/[^0-9-]/g, "")
+      const safeMst = (tx.merchantTaxCode || "nomst").replace(/[^a-zA-Z0-9-]/g, "")
+      const safeInv = (tx.invoiceNumber || tx.id.slice(0, 8)).replace(/[^a-zA-Z0-9_-]/g, "")
+      const folderPath = `02_CHUNG_TU_GOC/${String(i + 1).padStart(4, "0")}_${safeDate}_${safeMst}_${safeInv}`
+
+      let fileIds: string[] = []
+      try {
+        const arr = JSON.parse(tx.filesJson || "[]") as unknown
+        if (Array.isArray(arr)) fileIds = arr.filter((x): x is string => typeof x === "string")
+      } catch {
+        // ignore
+      }
+
+      let attachmentCount = 0
+      let hasPdf = false
+      let xmlContent: string | null = null
+      for (const fid of fileIds) {
+        const fRow = fileMap.get(fid)
+        if (!fRow) continue
+        try {
+          const buf = this.vault.readFile(fRow.relativePath)
+          const cleanName = fRow.normalizedAsciiName || fRow.filename.replace(/[^a-zA-Z0-9._-]/g, "_")
+          extraFiles.push({ path: `${folderPath}/${cleanName}`, data: buf })
+          attachmentCount++
+          if (cleanName.toLowerCase().endsWith(".pdf")) hasPdf = true
+          if (cleanName.toLowerCase().endsWith(".xml") && !xmlContent) {
+            xmlContent = buf.toString("utf8")
+          }
+        } catch {
+          // Skip missing vault file safely
+        }
+      }
+
+      const einv = einvByTxId.get(tx.id)
+      // Auto-render crisp Vietnamese A4 PDF from XML via Rust Krilla engine when no PDF attachment exists
+      if (xmlContent && !hasPdf) {
+        try {
+          const parsedXml = extractTT78Xml(xmlContent)
+          const sig = verifyEInvoiceXmlSignature(xmlContent, { sellerTaxCode: parsedXml.seller.taxCode })
+          const pdfBuf = renderNativeInvoicePdf(parsedXml, sig)
+          extraFiles.push({ path: `${folderPath}/${safeInv}_the_hien.pdf`, data: pdfBuf })
+          attachmentCount++
+        } catch {
+          // continue without generated PDF
+        }
+      }
+
+      const sigStatus = einv?.signatureStatus ?? tx.complianceStatus ?? "unknown"
+      const riskStatus = (tx.merchantTaxCode ? cpMap.get(tx.merchantTaxCode.trim()) : undefined) ?? einv?.sellerRiskStatus ?? "unknown"
+
+      extraFiles.push({
+        path: `${folderPath}/xac_minh_ho_so.json`,
+        data: Buffer.from(
+          JSON.stringify(
+            {
+              transactionId: tx.id,
+              issuedAt: tx.issuedAt,
+              invoiceSymbol: tx.invoiceSymbol,
+              invoiceNumber: tx.invoiceNumber,
+              merchant: tx.merchant,
+              merchantTaxCode: tx.merchantTaxCode,
+              totalVnd,
+              paymentMethod: tx.paymentMethod,
+              nonCashThresholdVnd: threshold,
+              nonCashRequired,
+              hasBankProof,
+              signatureStatus: sigStatus,
+              counterpartyRiskStatus: riskStatus
+            },
+            null,
+            2
+          ),
+          "utf8"
+        )
+      })
+
+      packRows.push({
+        index: i + 1,
+        id: tx.id,
+        issuedAt: tx.issuedAt || "",
+        direction: (tx.direction === "output" ? "output" : "input") as "input" | "output",
+        invoiceNumber: tx.invoiceNumber || "",
+        symbol: tx.invoiceSymbol || "",
+        merchant: tx.merchant || "",
+        merchantTaxCode: tx.merchantTaxCode || "",
+        preTaxVnd: Math.round(Number(tx.preTaxAmount ?? 0)),
+        vatVnd: Math.round(Number(tx.vatAmount ?? 0)),
+        totalVnd,
+        paymentMethod: tx.paymentMethod || "",
+        paymentStatus: tx.paymentStatus || "",
+        nonCashRequired,
+        hasBankProof,
+        signatureStatus: sigStatus,
+        counterpartyRiskStatus: riskStatus,
+        attachmentCount,
+        folderPath
+      })
+    }
+
+    const periodLabel = opts.dateFrom || opts.dateTo ? `${opts.dateFrom || "dau"}_${opts.dateTo || "nay"}` : "Tat_ca_ky"
+    return assembleAuditDefensePack({
+      workspaceName: ws.name,
+      workspaceTaxCode: ws.taxCode,
+      periodLabel,
+      generatedAt: new Date().toISOString(),
+      healthScore: auditReport.healthScore,
+      rows: packRows,
+      anomalies: auditReport.anomalies.map((a) => ({
+        severity: a.severity,
+        code: a.code,
+        title: a.title,
+        recommendation: a.recommendation,
+        amountVnd: a.amountVnd
+      })),
+      extraFiles
+    })
   }
 
   createFxCacheAdapter(): FxCacheAdapter {

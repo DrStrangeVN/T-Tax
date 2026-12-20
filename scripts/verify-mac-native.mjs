@@ -24,7 +24,8 @@ export function verifyMacNative(root = fileURLToPath(new URL("../release", impor
       `better-sqlite3/prebuilds/darwin-${arch}.node`,
       `@napi-rs/canvas-darwin-${arch}/skia.darwin-${arch}.node`,
       `pdfjs-dist/node_modules/@napi-rs/canvas-darwin-${arch}/skia.darwin-${arch}.node`,
-      `@img/sharp-darwin-${arch}/lib/sharp-darwin-${arch}-${sharpVersion}.node`
+      `@img/sharp-darwin-${arch}/lib/sharp-darwin-${arch}-${sharpVersion}.node`,
+      `@t-tax/engine-rs/ttax-engine.darwin-${arch}.node`
     ]
     for (const relative of paths) {
       const path = join(modules, relative)

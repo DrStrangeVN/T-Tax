@@ -6,6 +6,7 @@ import type {
   AiCopilotSession,
   ArApAgingReport,
   AuditIssue,
+  BankSyncConnectionConfig,
   BatchAnalyzeProgressEvent,
   CashflowAnalytics,
   CitDeclaration03Report,
@@ -21,6 +22,8 @@ import type {
   GdtReconciliationReport,
   HkdDeclaration01CnkdReport,
   HkdTaxSectorCode,
+  HtkkFormCode,
+  HtkkValidationReport,
   InventoryItemDTO,
   InventoryMovementDTO,
   InventoryStockCardReport,
@@ -38,8 +41,10 @@ import type {
   PitDeclaration05Report,
   PitEmployeeDTO,
   PitPayrollEntryDTO,
+  RustEngineStatus,
   SmartRuleDTO,
   TaxAuditReport,
+  TaxRiskBlacklistEntry,
   TransactionDirection,
   TrialBalanceRow,
   VatDeclaration01Report,
@@ -573,6 +578,48 @@ export interface TTaxTransport {
     toolName: string,
     args: Record<string, unknown>
   ) => Promise<{ isError: boolean; text: string; structuredContent?: unknown }>
+  // v0.4.0 Rust Engine + Tax Risk Scanner + Bank Sync + HTKK Validator + Audit Defense Pack
+  getRustEngineStatus?: () => Promise<RustEngineStatus>
+  getTaxRiskBlacklist?: (workspaceId: string) => Promise<TaxRiskBlacklistEntry[]>
+  saveTaxRiskBlacklist?: (workspaceId: string, input: TaxRiskBlacklistEntry[] | string) => Promise<TaxRiskBlacklistEntry[]>
+  scanWorkspaceTaxRisks?: (
+    workspaceId: string,
+    opts?: { dateFrom?: string; dateTo?: string; forceRefresh?: boolean }
+  ) => Promise<{
+    checkedCount: number
+    riskCount: number
+    closedCount: number
+    inactiveCount: number
+    results: Array<Record<string, unknown>>
+    auditReport: TaxAuditReport
+  }>
+  getBankSyncConnections?: (workspaceId: string) => Promise<BankSyncConnectionConfig[]>
+  saveBankSyncConnections?: (workspaceId: string, configs: BankSyncConnectionConfig[]) => Promise<BankSyncConnectionConfig[]>
+  syncBankConnectionNow?: (
+    workspaceId: string,
+    connectionId: string
+  ) => Promise<{ ok: boolean; fetched: number; inserted: number; skippedDuplicates: number; skippedLocked: number; autoMatched: number }>
+  validateHtkkDeclaration?: (
+    workspaceId: string,
+    formCode: HtkkFormCode,
+    opts?: Record<string, unknown>
+  ) => Promise<HtkkValidationReport>
+  exportAuditDefensePack?: (
+    workspaceId: string,
+    opts?: { dateFrom?: string; dateTo?: string; transactionIds?: string[] }
+  ) => Promise<{
+    savedPath?: string
+    canceled?: boolean
+    filename?: string
+    entryCount?: number
+    engineUsed?: "rust" | "js-fallback"
+    sha256Hex?: string
+  }>
+  exportNativeInvoicePdf?: (
+    parsed: ParsedEInvoice,
+    signature?: XmlSignatureVerification,
+    defaultFilename?: string
+  ) => Promise<{ savedPath?: string; canceled?: boolean }>
 }
 
 const TransportContext = createContext<TTaxTransport | null>(null)
@@ -875,6 +922,22 @@ export function createHttpTransport(baseUrl = "/api"): TTaxTransport {
     saveExternalMcpServer: (wsId, cfg) => post("/rpc", { method: "saveExternalMcpServer", args: [wsId, cfg] }),
     deleteExternalMcpServer: (wsId, id) => post("/rpc", { method: "deleteExternalMcpServer", args: [wsId, id] }),
     testExternalMcpServer: (wsId, cfg) => post("/rpc", { method: "testExternalMcpServer", args: [wsId, cfg] }),
-    callExternalMcpTool: (cfg, toolName, args) => post("/rpc", { method: "callExternalMcpTool", args: [cfg, toolName, args] })
+    callExternalMcpTool: (cfg, toolName, args) => post("/rpc", { method: "callExternalMcpTool", args: [cfg, toolName, args] }),
+    getRustEngineStatus: () => post("/rpc", { method: "getRustEngineStatus", args: [] }),
+    getTaxRiskBlacklist: (wsId) => post("/rpc", { method: "getTaxRiskBlacklist", args: [wsId] }),
+    saveTaxRiskBlacklist: (wsId, inp) => post("/rpc", { method: "saveTaxRiskBlacklist", args: [wsId, inp] }),
+    scanWorkspaceTaxRisks: (wsId, opts) => post("/rpc", { method: "scanWorkspaceTaxRisks", args: [wsId, opts] }),
+    getBankSyncConnections: (wsId) => post("/rpc", { method: "getBankSyncConnections", args: [wsId] }),
+    saveBankSyncConnections: (wsId, cfgs) => post("/rpc", { method: "saveBankSyncConnections", args: [wsId, cfgs] }),
+    syncBankConnectionNow: (wsId, connId) => post("/rpc", { method: "syncBankConnectionNow", args: [wsId, connId] }),
+    validateHtkkDeclaration: (wsId, formCode, opts) => post("/rpc", { method: "validateHtkkDeclaration", args: [wsId, formCode, opts] }),
+    exportAuditDefensePack: (wsId, opts) =>
+      downloadFile("/export-custom", { type: "audit_defense_pack", workspaceId: wsId, filters: opts }, "ho_so_giai_trinh_thue.zip"),
+    exportNativeInvoicePdf: (parsed, signature, defaultFilename) =>
+      downloadFile(
+        "/export-custom",
+        { type: "native_invoice_pdf", parsed, signature, filename: defaultFilename },
+        defaultFilename || "hoa_don_gtgt.pdf"
+      )
   }
 }

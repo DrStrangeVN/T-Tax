@@ -207,7 +207,7 @@ describe("Round 4: AI Intelligence, Tax Audit, Cashflow, AR/AP, Fixed Assets, Sm
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)])
 
     const { tools } = await client.listTools()
-    expect(tools.length).toBe(26)
+    expect(tools.length).toBe(29)
     expect(tools.map((t) => t.name)).toContain("ttax_run_tax_audit")
     expect(tools.map((t) => t.name)).toContain("ttax_get_cashflow_forecast")
     expect(tools.map((t) => t.name)).toContain("ttax_get_financial_statements")
@@ -282,7 +282,7 @@ describe("Round 4: AI Intelligence, Tax Audit, Cashflow, AR/AP, Fixed Assets, Sm
       })
       await httpClient.connect(httpTransport)
       const httpTools = await httpClient.listTools()
-      expect(httpTools.tools.length).toBe(26)
+      expect(httpTools.tools.length).toBe(29)
       const ov = await httpClient.callTool({
         name: "ttax_get_financial_overview",
         arguments: { response_format: "json" }
@@ -305,7 +305,7 @@ describe("Round 4: AI Intelligence, Tax Audit, Cashflow, AR/AP, Fixed Assets, Sm
     })
     await stdioClient.connect(stdioTransport)
     const stdioTools = await stdioClient.listTools()
-    expect(stdioTools.tools.length).toBe(26)
+    expect(stdioTools.tools.length).toBe(29)
     const wsCall = await stdioClient.callTool({
       name: "ttax_list_workspaces",
       arguments: { response_format: "json" }

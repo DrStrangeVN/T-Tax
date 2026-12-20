@@ -22,6 +22,29 @@ function escapeHtml(value: string | null | undefined): string {
 }
 import { safeAsciiFilename } from "./filename-ascii.js"
 import { generateVietQrDataUrl } from "./vietqr.js"
+import { tryExportStructuredXlsxRs, type XlsxCellStyle, type XlsxRowSpec } from "../native/engine-rs.js"
+
+const RS_HEADER_STYLE: XlsxCellStyle = {
+  bold: true,
+  fontSize: 10,
+  align: "center",
+  valign: "middle",
+  wrapText: true,
+  bgHex: 0xf1f5f9,
+  borderThin: true
+}
+
+const rsText = (value: string | null | undefined, numFmt?: string) => ({
+  kind: "text" as const,
+  valueStr: value ?? "",
+  style: numFmt ? { numFmt } : undefined
+})
+
+const rsNum = (value: number, bold = false) => ({
+  kind: "number" as const,
+  valueNum: Number.isFinite(Number(value)) ? Number(value) : 0,
+  style: { numFmt: "#,##0", bold }
+})
 
 export interface ExportInvoiceRow {
   id: string
@@ -82,24 +105,13 @@ export async function exportHtkkExcelBuffer(params: {
   direction: "input" | "output"
   rows: ExportInvoiceRow[]
 }): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook()
-  wb.creator = "T-Tax"
   const title = params.direction === "input" ? "Bang ke Mua vao" : "Bang ke Ban ra"
-  const ws = wb.addWorksheet(title)
-
-  ws.mergeCells("A1:J1")
-  ws.getCell("A1").value =
+  const heading =
     params.direction === "input"
       ? `BẢNG KÊ HÓA ĐƠN, CHỨNG TỪ HÀNG HÓA, DỊCH VỤ MUA VÀO (${params.periodLabel})`
       : `BẢNG KÊ HÓA ĐƠN, CHỨNG TỪ HÀNG HÓA, DỊCH VỤ BÁN RA (${params.periodLabel})`
-  ws.getCell("A1").font = { bold: true, size: 13, name: "Arial" }
-  ws.getCell("A1").alignment = { horizontal: "center" }
-
-  ws.mergeCells("A2:J2")
-  ws.getCell("A2").value = `Người nộp thuế: ${params.workspaceName} — MST: ${params.workspaceTaxCode}`
-  ws.getCell("A2").font = { size: 10, italic: true, name: "Arial" }
-
-  const headerRow = ws.addRow([
+  const filtered = params.rows.filter((r) => r.direction === params.direction)
+  const headers = [
     "STT",
     "Ký hiệu mẫu số",
     "Ký hiệu hóa đơn",
@@ -112,10 +124,87 @@ export async function exportHtkkExcelBuffer(params: {
     "Thuế suất",
     "Thuế GTGT",
     "Ghi chú"
-  ])
+  ]
+
+  const rsRows: XlsxRowSpec[] = [
+    { cells: [{ kind: "blank" as const }] },
+    { cells: [{ kind: "blank" as const }] },
+    { height: 24, cells: headers.map((h) => ({ kind: "text" as const, valueStr: h, style: RS_HEADER_STYLE })) },
+    ...filtered.map((r, idx) => ({
+      cells: [
+        { kind: "number" as const, valueNum: idx + 1, style: { numFmt: "0" } },
+        rsText(r.templateCode, "@"),
+        rsText(r.symbol, "@"),
+        rsText(r.invoiceNumber, "@"),
+        rsText(r.issuedAt),
+        rsText(r.merchant),
+        rsText(r.merchantTaxCode, "@"),
+        rsText(r.name ?? r.description),
+        rsNum(r.preTaxAmount),
+        rsText(r.vatRate),
+        rsNum(r.vatAmount),
+        rsText(r.note)
+      ]
+    }))
+  ]
+  if (filtered.length > 0) {
+    const firstExcelRow = 4
+    const lastExcelRow = firstExcelRow + filtered.length - 1
+    rsRows.push({
+      cells: [
+        rsText(""),
+        rsText(""),
+        rsText(""),
+        rsText(""),
+        rsText(""),
+        { kind: "text" as const, valueStr: "TỔNG CỘNG", style: { bold: true } },
+        rsText(""),
+        rsText(""),
+        { kind: "formula" as const, valueStr: `SUM(I${firstExcelRow}:I${lastExcelRow})`, style: { bold: true, numFmt: "#,##0" } },
+        rsText(""),
+        { kind: "formula" as const, valueStr: `SUM(K${firstExcelRow}:K${lastExcelRow})`, style: { bold: true, numFmt: "#,##0" } },
+        rsText("")
+      ]
+    })
+  }
+  const rsBuf = tryExportStructuredXlsxRs({
+    sheets: [
+      {
+        name: title,
+        columnWidths: [6, 12, 14, 14, 13, 32, 16, 34, 18, 11, 16, 22],
+        merges: [
+          { firstRow: 0, firstCol: 0, lastRow: 0, lastCol: 9, value: heading, style: { bold: true, fontSize: 13, align: "center" } },
+          {
+            firstRow: 1,
+            firstCol: 0,
+            lastRow: 1,
+            lastCol: 9,
+            value: `Người nộp thuế: ${params.workspaceName} — MST: ${params.workspaceTaxCode}`,
+            style: { italic: true, fontSize: 10 }
+          }
+        ],
+        rows: rsRows
+      }
+    ]
+  })
+  if (rsBuf) return rsBuf
+
+  const wb = new ExcelJS.Workbook()
+  wb.creator = "T-Tax"
+  const ws = wb.addWorksheet(title)
+
+  ws.mergeCells("A1:J1")
+  ws.getCell("A1").value = heading
+  ws.getCell("A1").font = { bold: true, size: 13, name: "Arial" }
+  ws.getCell("A1").alignment = { horizontal: "center" }
+
+  ws.mergeCells("A2:J2")
+  ws.getCell("A2").value = `Người nộp thuế: ${params.workspaceName} — MST: ${params.workspaceTaxCode}`
+  ws.getCell("A2").font = { size: 10, italic: true, name: "Arial" }
+
+  const headerRow = ws.addRow(headers)
   styleHeaderRow(headerRow)
 
-  const filtered = params.rows.filter((r) => r.direction === params.direction)
   const firstDataRow = headerRow.number + 1
 
   filtered.forEach((r, idx) => {
@@ -188,12 +277,9 @@ export async function exportMisaImportExcelBuffer(params: {
   direction: "input" | "output"
   rows: ExportInvoiceRow[]
 }): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook()
-  wb.creator = "T-Tax"
   const sheetName = params.direction === "input" ? "ChungTuMuaHang" : "ChungTuBanHang"
-  const ws = wb.addWorksheet(sheetName)
-
-  const header = ws.addRow([
+  const list = params.rows.filter((r) => r.direction === params.direction)
+  const headers = [
     "Ngày hạch toán",
     "Ngày chứng từ",
     "Số chứng từ",
@@ -210,10 +296,46 @@ export async function exportMisaImportExcelBuffer(params: {
     "Tiền thuế GTGT",
     "TK Thuế GTGT",
     "Tổng thanh toán"
-  ])
-  styleHeaderRow(header)
+  ]
+  const rsBuf = tryExportStructuredXlsxRs({
+    sheets: [
+      {
+        name: sheetName,
+        columnWidths: headers.map(() => 18),
+        rows: [
+          { height: 24, cells: headers.map((h) => ({ kind: "text" as const, valueStr: h, style: RS_HEADER_STYLE })) },
+          ...list.map((r, idx) => ({
+            cells: [
+              rsText(r.issuedAt),
+              rsText(r.issuedAt),
+              rsText(`${params.direction === "input" ? "MH" : "BH"}${String(idx + 1).padStart(5, "0")}`, "@"),
+              rsText(r.templateCode, "@"),
+              rsText(r.symbol, "@"),
+              rsText(r.invoiceNumber, "@"),
+              rsText(r.merchantTaxCode, "@"),
+              rsText(r.merchant),
+              rsText(r.name ?? r.description),
+              rsText(r.debitAccount ?? (params.direction === "input" ? "6427" : "131"), "@"),
+              rsText(r.creditAccount ?? (params.direction === "input" ? "331" : "5111"), "@"),
+              rsNum(r.preTaxAmount),
+              rsText(r.vatRate),
+              rsNum(r.vatAmount),
+              rsText(r.taxAccount ?? (params.direction === "input" ? "1331" : "33311"), "@"),
+              rsNum(r.totalAmount)
+            ]
+          }))
+        ]
+      }
+    ]
+  })
+  if (rsBuf) return rsBuf
 
-  const list = params.rows.filter((r) => r.direction === params.direction)
+  const wb = new ExcelJS.Workbook()
+  wb.creator = "T-Tax"
+  const ws = wb.addWorksheet(sheetName)
+
+  const header = ws.addRow(headers)
+  styleHeaderRow(header)
   list.forEach((r, idx) => {
     const voucherNo = `${params.direction === "input" ? "MH" : "BH"}${String(idx + 1).padStart(5, "0")}`
     const row = ws.addRow([
@@ -254,9 +376,7 @@ export async function exportMisaImportExcelBuffer(params: {
  * Generates Fast Accounting / Bravo compatible flat ledger Excel import.
  */
 export async function exportFastBravoExcelBuffer(rows: ExportInvoiceRow[]): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook()
-  const ws = wb.addWorksheet("Import_ChungTu")
-  const header = ws.addRow([
+  const headers = [
     "ngay_ct",
     "so_ct",
     "ma_kh",
@@ -273,7 +393,43 @@ export async function exportFastBravoExcelBuffer(rows: ExportInvoiceRow[]): Prom
     "tien_thue",
     "tk_thue",
     "tong_tt"
-  ])
+  ]
+  const rsBuf = tryExportStructuredXlsxRs({
+    sheets: [
+      {
+        name: "Import_ChungTu",
+        columnWidths: headers.map(() => 16),
+        rows: [
+          { height: 24, cells: headers.map((h) => ({ kind: "text" as const, valueStr: h, style: RS_HEADER_STYLE })) },
+          ...rows.map((r, idx) => ({
+            cells: [
+              rsText(r.issuedAt),
+              rsText(`CT${String(idx + 1).padStart(5, "0")}`, "@"),
+              rsText(r.merchantTaxCode, "@"),
+              rsText(r.merchant),
+              rsText(r.merchantTaxCode, "@"),
+              rsText(r.templateCode, "@"),
+              rsText(r.symbol, "@"),
+              rsText(r.invoiceNumber, "@"),
+              rsText(r.name),
+              rsText(r.debitAccount ?? "6428", "@"),
+              rsText(r.creditAccount ?? "331", "@"),
+              rsNum(r.preTaxAmount),
+              rsText(r.vatRate),
+              rsNum(r.vatAmount),
+              rsText(r.taxAccount ?? "1331", "@"),
+              rsNum(r.totalAmount)
+            ]
+          }))
+        ]
+      }
+    ]
+  })
+  if (rsBuf) return rsBuf
+
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet("Import_ChungTu")
+  const header = ws.addRow(headers)
   styleHeaderRow(header)
 
   rows.forEach((r, idx) => {
@@ -613,9 +769,42 @@ export async function exportBatchXmlExcelBuffer(params: {
     issueSummary?: string
   }>
 }): Promise<Buffer> {
+  const headers = ["Tên tệp", "Ngày lập", "Ký hiệu", "Số HĐ", "MST Người bán", "Tên Người bán", "Chữ ký số", "Trước thuế", "Thuế GTGT", "Tổng thanh toán", "Trạng thái", "Lưu ý kiểm toán"]
+  const rsBuf = tryExportStructuredXlsxRs({
+    sheets: [
+      {
+        name: "Ket qua quet XML",
+        columnWidths: [24, 13, 11, 12, 15, 32, 14, 15, 14, 16, 12, 36],
+        rows: [
+          { height: 24, cells: headers.map((h) => ({ kind: "text" as const, valueStr: h, style: RS_HEADER_STYLE })) },
+          ...params.items.map((it) => {
+            const p = it.parsed
+            return {
+              cells: [
+                rsText(it.filename),
+                rsText(p?.issuedDate),
+                rsText(p ? `${p.templateCode}${p.symbol}` : "", "@"),
+                rsText(p?.invoiceNumber, "@"),
+                rsText(p?.seller.taxCode, "@"),
+                rsText(p?.seller.name),
+                rsText(it.signature?.status),
+                rsNum(p?.totals.totalBeforeVat ?? 0),
+                rsNum(p?.totals.totalVat ?? 0),
+                rsNum(p?.totals.totalPayable ?? 0),
+                rsText(it.status),
+                rsText(it.issueSummary)
+              ]
+            }
+          })
+        ]
+      }
+    ]
+  })
+  if (rsBuf) return rsBuf
+
   const wb = new ExcelJS.Workbook()
   const ws = wb.addWorksheet("Ket qua quet XML")
-  const header = ws.addRow(["Tên tệp", "Ngày lập", "Ký hiệu", "Số HĐ", "MST Người bán", "Tên Người bán", "Chữ ký số", "Trước thuế", "Thuế GTGT", "Tổng thanh toán", "Trạng thái", "Lưu ý kiểm toán"])
+  const header = ws.addRow(headers)
   styleHeaderRow(header)
   for (const it of params.items) {
     const p = it.parsed

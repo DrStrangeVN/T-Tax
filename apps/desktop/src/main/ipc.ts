@@ -11,17 +11,22 @@ import {
   downloadGdtInvoiceXmlZip,
   fetchGdtCaptcha,
   getHistoricalExchangeRate,
+  getRustEngineStatus,
   queryGdtInvoices,
+  renderNativeInvoicePdf,
   safeAsciiFilename,
   testProviderVisionSupport,
   type AccountingRegime,
+  type BankSyncConnectionConfig,
   type CopilotAttachmentInput,
   type GdtInvoiceSummary,
+  type HtkkFormCode,
   type LLMProviderConfig,
   type LLMProviderType,
   type LineItemDTO,
   type OutgoingInvoiceTemplateData,
   type ParsedEInvoice,
+  type TaxRiskBlacklistEntry,
   type TransactionDirection,
   type XmlSignatureVerification
 } from "@t-tax/core"
@@ -964,6 +969,78 @@ export function registerIpcHandlers(params: {
       }
       case "callExternalMcpTool":
         return callExternalMcpTool(args[0] as never, args[1] as string, (args[2] as Record<string, unknown>) ?? {})
+
+      // v0.4.0 Rust Engine + Tax Risk Scanner + Bank Sync + HTKK Validator + Audit Defense Pack
+      case "getRustEngineStatus":
+        return getRustEngineStatus()
+      case "getTaxRiskBlacklist":
+        return service.getTaxRiskBlacklist(args[0] as string)
+      case "saveTaxRiskBlacklist":
+        return service.saveTaxRiskBlacklist(args[0] as string, args[1] as TaxRiskBlacklistEntry[] | string)
+      case "scanWorkspaceTaxRisks":
+        return service.scanWorkspaceTaxRisks(
+          args[0] as string,
+          args[1] as { dateFrom?: string; dateTo?: string; forceRefresh?: boolean } | undefined
+        )
+      case "getBankSyncConnections":
+        return service.getBankSyncConnections(args[0] as string, { maskSecrets: true })
+      case "saveBankSyncConnections":
+        return service.saveBankSyncConnections(
+          args[0] as string,
+          args[1] as BankSyncConnectionConfig[],
+          (v) => secrets.encrypt(v),
+          (v) => secrets.decrypt(v)
+        )
+      case "syncBankConnectionNow": {
+        const res = await service.syncBankConnectionNow(
+          args[0] as string,
+          args[1] as string,
+          (v) => secrets.decrypt(v)
+        )
+        params.onCountsChanged()
+        return res
+      }
+      case "validateHtkkDeclaration":
+        return service.validateHtkkDeclaration(
+          args[0] as string,
+          args[1] as HtkkFormCode,
+          (args[2] as Record<string, unknown>) ?? {}
+        )
+      case "exportAuditDefensePack": {
+        const pack = await service.exportAuditDefensePack(
+          args[0] as string,
+          args[1] as { dateFrom?: string; dateTo?: string; transactionIds?: string[] } | undefined
+        )
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), safeAsciiFilename(pack.filename)),
+          filters: [{ name: "ZIP Archive", extensions: ["zip"] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, pack.zipBuffer)
+        return {
+          savedPath: saveRes.filePath,
+          filename: pack.filename,
+          entryCount: pack.entryCount,
+          engineUsed: pack.engineUsed,
+          sha256Hex: pack.sha256Hex
+        }
+      }
+      case "exportNativeInvoicePdf": {
+        const parsed = args[0] as ParsedEInvoice
+        const signature = args[1] as XmlSignatureVerification | undefined
+        const defaultName = safeAsciiFilename(String(args[2] || `${parsed.symbol || "HD"}_${parsed.invoiceNumber || "export"}.pdf`))
+        const pdfBuf = renderNativeInvoicePdf(parsed, signature)
+        if (!pdfBuf) {
+          throw new Error("Rust PDF engine chưa sẵn sàng trên kiến trúc này.")
+        }
+        const saveRes = await dialog.showSaveDialog({
+          defaultPath: join(app.getPath("downloads"), defaultName.endsWith(".pdf") ? defaultName : `${defaultName}.pdf`),
+          filters: [{ name: "PDF Document", extensions: ["pdf"] }]
+        })
+        if (saveRes.canceled || !saveRes.filePath) return { canceled: true }
+        await writeFile(saveRes.filePath, pdfBuf)
+        return { savedPath: saveRes.filePath }
+      }
 
       default:
         throw new Error(`Unknown IPC method: ${method}`)

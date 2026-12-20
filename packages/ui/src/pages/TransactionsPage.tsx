@@ -1498,6 +1498,28 @@ export function TransactionsPage({
               </option>
             ))}
           </select>
+          {transport.exportAuditDefensePack && (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await transport.exportAuditDefensePack!(workspace.id, {
+                    transactionIds: [...selectedIds]
+                  })
+                  if (!res.canceled && res.savedPath) {
+                    onToast(`Đã xuất bộ hồ sơ giải trình (${res.entryCount ?? selectedIds.size} mục): ${res.savedPath}`, "ok")
+                  }
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : "Xuất bộ hồ sơ giải trình thất bại.", "err")
+                }
+              }}
+              className="gb"
+              title="Đóng gói PDF mục lục + XLSX bảng kê + tệp gốc + SHA256SUMS.txt"
+            >
+              <Download size={12.5} />
+              <span>Hồ sơ giải trình ZIP</span>
+            </button>
+          )}
           <button type="button" onClick={handleBulkDelete} className="gb text-[var(--rose)]">
             <Trash2 size={12.5} />
             <span>{confirmBulkDelete ? `Xác nhận xóa ${selectedIds.size}?` : "Xóa"}</span>

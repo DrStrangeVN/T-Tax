@@ -10,6 +10,11 @@ files:
   - "!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
   - "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}"
   - "!**/node_modules/*.d.ts"
+  - "!**/node_modules/@t-tax/engine-rs/target/**"
+  - "!**/node_modules/@t-tax/engine-rs/src/**"
+  - "!**/node_modules/@t-tax/engine-rs/assets/**"
+  - "!**/node_modules/@t-tax/engine-rs/scripts/**"
+  - "!**/node_modules/@t-tax/engine-rs/{Cargo.toml,Cargo.lock,build.rs}"
   - "!**/*.{iml,o,hprof,orig,pyc,pyo,rbc,swp,csproj,sln,xproj}"
 asar: true
 asarUnpack:
@@ -19,6 +24,7 @@ asarUnpack:
   - "node_modules/@img/**"
   - "node_modules/@napi-rs/**"
   - "node_modules/pdfjs-dist/**"
+  - "node_modules/@t-tax/engine-rs/**"
 npmRebuild: true
 mac:
   category: public.app-category.finance

@@ -247,12 +247,28 @@ export function BatchConverterPage({ workspace, onRefreshCounts, onToast }: Batc
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            disabled={!previewHtml || !transport.isDesktop}
-            title={transport.isDesktop ? "Lưu PDF" : "Xuất PDF cần T-Tax Desktop"}
-            onClick={() =>
-              previewHtml &&
-              transport.savePdfFromHtml(`${previewItem.parsed?.symbol}_${previewItem.parsed?.invoiceNumber}.pdf`, previewHtml)
+            disabled={!previewItem.parsed && !previewHtml}
+            title={
+              transport.exportNativeInvoicePdf
+                ? "Kết xuất PDF tiếng Việt gốc bằng Rust engine (Desktop & Web)"
+                : "Lưu PDF"
             }
+            onClick={async () => {
+              const outName = `${previewItem.parsed?.symbol || "HD"}_${previewItem.parsed?.invoiceNumber || "export"}.pdf`
+              try {
+                if (previewItem.parsed && transport.exportNativeInvoicePdf) {
+                  const res = await transport.exportNativeInvoicePdf(previewItem.parsed, previewItem.signature, outName)
+                  if (!res.canceled && res.savedPath) onToast(`Đã xuất PDF: ${res.savedPath}`, "ok")
+                  return
+                }
+                if (previewHtml && transport.isDesktop) {
+                  const res = await transport.savePdfFromHtml(outName, previewHtml)
+                  if (!res.canceled && res.savedPath) onToast(`Đã lưu PDF: ${res.savedPath}`, "ok")
+                }
+              } catch (err) {
+                onToast(err instanceof Error ? err.message : "Xuất PDF thất bại.", "err")
+              }
+            }}
             className="pb"
           >
             <FileDown size={13} />

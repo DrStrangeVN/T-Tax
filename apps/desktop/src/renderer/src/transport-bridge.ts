@@ -180,6 +180,16 @@ export function buildDesktopTransport(platform: "macos" | "windows" | "linux"): 
     saveExternalMcpServer: (id, cfg) => b.rpc("saveExternalMcpServer", id, cfg),
     deleteExternalMcpServer: (id, sid) => b.rpc("deleteExternalMcpServer", id, sid),
     testExternalMcpServer: (id, cfg) => b.rpc("testExternalMcpServer", id, cfg),
-    callExternalMcpTool: (cfg, toolName, args) => b.rpc("callExternalMcpTool", cfg, toolName, args)
+    callExternalMcpTool: (cfg, toolName, args) => b.rpc("callExternalMcpTool", cfg, toolName, args),
+    getRustEngineStatus: () => b.rpc("getRustEngineStatus"),
+    getTaxRiskBlacklist: (id) => b.rpc("getTaxRiskBlacklist", id),
+    saveTaxRiskBlacklist: (id, inp) => b.rpc("saveTaxRiskBlacklist", id, inp),
+    scanWorkspaceTaxRisks: (id, opts) => b.rpc("scanWorkspaceTaxRisks", id, opts),
+    getBankSyncConnections: (id) => b.rpc("getBankSyncConnections", id),
+    saveBankSyncConnections: (id, cfgs) => b.rpc("saveBankSyncConnections", id, cfgs),
+    syncBankConnectionNow: (id, connId) => b.rpc("syncBankConnectionNow", id, connId),
+    validateHtkkDeclaration: (id, formCode, opts) => b.rpc("validateHtkkDeclaration", id, formCode, opts),
+    exportAuditDefensePack: (id, opts) => b.rpc("exportAuditDefensePack", id, opts),
+    exportNativeInvoicePdf: (parsed, sig, fname) => b.rpc("exportNativeInvoicePdf", parsed, sig, fname)
   }
 }

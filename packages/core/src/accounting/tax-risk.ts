@@ -76,3 +76,138 @@ export async function lookupVietnamTaxCode(taxCode: string): Promise<TaxCodeLook
     return { taxCode: clean, found: false, status: "unknown", source: "offline", checkedAt: now }
   }
 }
+
+export interface TaxRiskBlacklistEntry {
+  taxCode: string
+  reason: string
+  source: string
+  flaggedAt: string
+}
+
+export interface BatchTaxCodeLookupOptions {
+  concurrency?: number
+  cacheTtlHours?: number
+  existingCache?: Map<string, TaxCodeLookupResult>
+  blacklist?: TaxRiskBlacklistEntry[]
+  fetcher?: (taxCode: string) => Promise<TaxCodeLookupResult>
+}
+
+/**
+ * Parses a GDT / internal tax-risk enterprise blacklist from JSON or CSV (`mst,reason,source`).
+ */
+export function parseRiskBlacklistCsvOrJson(raw: string): TaxRiskBlacklistEntry[] {
+  const text = String(raw ?? "").replace(/^\uFEFF/, "").trim()
+  if (!text) return []
+  const now = new Date().toISOString()
+
+  if (text.startsWith("[") || text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as unknown
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { entries?: unknown[] }).entries)
+          ? (parsed as { entries: unknown[] }).entries
+          : []
+      const out: TaxRiskBlacklistEntry[] = []
+      for (const item of arr) {
+        if (typeof item === "string") {
+          const mst = item.trim()
+          if (isValidVietnamTaxCodeFormat(mst)) {
+            out.push({ taxCode: mst, reason: "Danh sách MST rủi ro nạp thủ công", source: "manual-json", flaggedAt: now })
+          }
+          continue
+        }
+        if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>
+          const mst = String(rec.taxCode ?? rec.mst ?? "").trim()
+          if (!isValidVietnamTaxCodeFormat(mst)) continue
+          out.push({
+            taxCode: mst,
+            reason: String(rec.reason ?? rec.note ?? "Danh sách MST rủi ro về thuế").trim(),
+            source: String(rec.source ?? "manual-json").trim(),
+            flaggedAt: String(rec.flaggedAt ?? now)
+          })
+        }
+      }
+      return out
+    } catch {
+      return []
+    }
+  }
+
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  const out: TaxRiskBlacklistEntry[] = []
+  for (const line of lines) {
+    const cols = line.split(/[;,\t]/).map((c) => c.trim().replace(/^"|"$/g, ""))
+    const mst = (cols[0] ?? "").trim()
+    if (!isValidVietnamTaxCodeFormat(mst)) continue
+    out.push({
+      taxCode: mst,
+      reason: cols[1] || "Danh sách MST rủi ro (CSV)",
+      source: cols[2] || "manual-csv",
+      flaggedAt: now
+    })
+  }
+  return out
+}
+
+/**
+ * Batch-scans unique Vietnam tax codes with bounded concurrency, TTL cache, and local blacklist overrides.
+ */
+export async function batchLookupVietnamTaxCodes(
+  taxCodes: string[],
+  opts: BatchTaxCodeLookupOptions = {}
+): Promise<Map<string, TaxCodeLookupResult>> {
+  const concurrency = Math.max(1, Math.min(8, opts.concurrency ?? 4))
+  const ttlMs = Math.max(0, opts.cacheTtlHours ?? 24) * 3_600_000
+  const fetcher = opts.fetcher ?? lookupVietnamTaxCode
+  const blacklistMap = new Map((opts.blacklist ?? []).map((b) => [b.taxCode.trim(), b]))
+  const results = new Map<string, TaxCodeLookupResult>()
+  const unique = [...new Set(taxCodes.map((t) => t.trim()).filter(Boolean))]
+  const queue: string[] = []
+  const nowMs = Date.now()
+
+  for (const mst of unique) {
+    const blk = blacklistMap.get(mst)
+    if (blk) {
+      results.set(mst, {
+        taxCode: mst,
+        found: true,
+        status: "risk_flagged",
+        source: `blacklist:${blk.source}`,
+        name: undefined,
+        address: blk.reason,
+        checkedAt: new Date(nowMs).toISOString()
+      })
+      continue
+    }
+    const cached = opts.existingCache?.get(mst)
+    if (cached && ttlMs > 0) {
+      const ts = Date.parse(cached.checkedAt)
+      if (!Number.isNaN(ts) && nowMs - ts < ttlMs && cached.source !== "offline") {
+        results.set(mst, cached)
+        continue
+      }
+    }
+    queue.push(mst)
+  }
+
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < queue.length) {
+      const idx = cursor++
+      const mst = queue[idx]!
+      let res = await fetcher(mst)
+      if (res.source === "offline") {
+        // One short retry for transient rate-limit / blip
+        await new Promise((r) => setTimeout(r, 250))
+        res = await fetcher(mst)
+      }
+      results.set(mst, res)
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, queue.length) }, () => worker())
+  await Promise.all(workers)
+  return results
+}

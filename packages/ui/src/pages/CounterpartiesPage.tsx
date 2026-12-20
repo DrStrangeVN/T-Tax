@@ -39,6 +39,53 @@ export function CounterpartiesPage({ workspace, initialSearch, onToast }: Counte
   const [lookupMst, setLookupMst] = useState("")
   const [checkingMst, setCheckingMst] = useState<string | null>(null)
   const [batchChecking, setBatchChecking] = useState(false)
+  const [scanningRisks, setScanningRisks] = useState(false)
+  const [blacklistOpen, setBlacklistOpen] = useState(false)
+  const [blacklistRaw, setBlacklistRaw] = useState("")
+  const [blacklistCount, setBlacklistCount] = useState(0)
+
+  const openBlacklistModal = async () => {
+    try {
+      const entries = (await transport.getTaxRiskBlacklist?.(workspace.id)) ?? []
+      setBlacklistCount(entries.length)
+      setBlacklistRaw(
+        entries.length
+          ? entries.map((e) => `${e.taxCode},${e.reason ?? ""},${e.source ?? "manual"}`).join("\n")
+          : ""
+      )
+      setBlacklistOpen(true)
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không tải được danh sách đen MST.", "err")
+    }
+  }
+
+  const handleSaveBlacklist = async () => {
+    try {
+      const saved = (await transport.saveTaxRiskBlacklist?.(workspace.id, blacklistRaw)) ?? []
+      setBlacklistCount(saved.length)
+      setBlacklistOpen(false)
+      onToast(`Đã lưu ${saved.length} MST vào danh sách đen rủi ro thuế.`, "ok")
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Lưu danh sách đen thất bại.", "err")
+    }
+  }
+
+  const handleScanRisks = async () => {
+    if (!transport.scanWorkspaceTaxRisks) return
+    setScanningRisks(true)
+    try {
+      const res = await transport.scanWorkspaceTaxRisks(workspace.id, { forceRefresh: false })
+      onToast(
+        `Đã quét ${res.checkedCount} MST · Rủi ro: ${res.riskCount}, Ngừng HĐ: ${res.closedCount}, Tạm nghỉ: ${res.inactiveCount}.`,
+        res.riskCount > 0 || res.closedCount > 0 ? "warn" : "ok"
+      )
+      await load()
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Quét rủi ro MST thất bại.", "err")
+    } finally {
+      setScanningRisks(false)
+    }
+  }
 
   useEffect(() => {
     if (initialSearch !== undefined) setSearch(initialSearch)
@@ -118,6 +165,17 @@ export function CounterpartiesPage({ workspace, initialSearch, onToast }: Counte
             <button type="button" onClick={handleBatchRefresh} disabled={batchChecking} className="gb">
               <RefreshCw size={12.5} className={batchChecking ? "animate-spin" : ""} />
               <span>Kiểm tra các MST chưa tra cứu</span>
+            </button>
+          )}
+          {transport.scanWorkspaceTaxRisks && (
+            <button type="button" onClick={() => void handleScanRisks()} disabled={scanningRisks} className="gb">
+              <ShieldAlert size={12.5} className={scanningRisks ? "animate-spin" : ""} />
+              <span>Quét rủi ro MST</span>
+            </button>
+          )}
+          {transport.getTaxRiskBlacklist && (
+            <button type="button" onClick={() => void openBlacklistModal()} className="gb">
+              <span>Danh sách đen MST</span>
             </button>
           )}
         </div>
@@ -234,6 +292,31 @@ export function CounterpartiesPage({ workspace, initialSearch, onToast }: Counte
           </tbody>
         </table>
       </div>
+
+      {blacklistOpen && (
+        <div className="fixed inset-0 z-[110] grid place-items-center bg-black/45 p-4" onClick={() => setBlacklistOpen(false)}>
+          <div onClick={(e) => e.stopPropagation()} className="glass-overlay w-full max-w-[520px] rounded-[16px] p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[14.5px] font-bold">Danh sách đen MST rủi ro ({blacklistCount})</h3>
+              <span className="tag">CSV / JSON</span>
+            </div>
+            <p className="text-[11.5px] text-[var(--muted)]">
+              Nhập mỗi dòng theo dạng <code>MST,Lý do,Nguồn</code> hoặc dán mảng JSON (ví dụ công văn Cục Thuế / doanh nghiệp bỏ trốn).
+            </p>
+            <textarea
+              value={blacklistRaw}
+              onChange={(e) => setBlacklistRaw(e.target.value)}
+              rows={8}
+              placeholder={"0101234567,Công văn cảnh báo rủi ro HĐ,Cục Thuế\n0319876543,Bỏ địa chỉ kinh doanh,Tổng cục Thuế"}
+              className="w-full p-3 rounded-[10px] bg-[var(--raised)] border border-[var(--line)] font-mono text-[11.5px] outline-none"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setBlacklistOpen(false)} className="gb">Đóng</button>
+              <button type="button" onClick={() => void handleSaveBlacklist()} className="pb">Lưu danh sách</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

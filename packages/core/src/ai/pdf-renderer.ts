@@ -1,4 +1,5 @@
 import { throwIfAborted } from "./resilience.js"
+import { tryComputeImageDhashRs, tryNormalizeImageRs } from "../native/engine-rs.js"
 import sharp from "sharp"
 import { createCanvas, type Canvas, type SKRSContext2D } from "@napi-rs/canvas"
 import { execFile } from "node:child_process"
@@ -153,6 +154,24 @@ export async function normalizeImageForLLM(
   const rotatedDeg = options.autoOrient ? await detectImageOrientationDeg(buffer, options.signal) : 0
   throwIfAborted(options.signal)
 
+  // Fast pure-Rust SIMD path for PNG/JPEG (falls back to sharp for WebP lossy or EXIF-heavy formats)
+  if (format === "jpeg" || format === "png") {
+    try {
+      const rsOut = tryNormalizeImageRs(buffer, {
+        format,
+        maxDimension,
+        rotateDeg: rotatedDeg,
+        enhanceHandwriting: options.enhanceHandwriting,
+        jpegQuality: 88
+      })
+      if (rsOut) {
+        return { mediaType: rsOut.mediaType, buffer: rsOut.buffer, rotatedDeg }
+      }
+    } catch {
+      // Fall back to sharp seamlessly
+    }
+  }
+
   let img = sharp(buffer, { failOn: "none" }).rotate()
   if (rotatedDeg !== 0) {
     img = img.rotate(rotatedDeg)
@@ -171,6 +190,13 @@ export async function normalizeImageForLLM(
     return { mediaType: "image/jpeg", buffer: await img.jpeg({ quality: 88 }).toBuffer(), rotatedDeg }
   }
   return { mediaType: "image/webp", buffer: await img.webp({ quality: 84 }).toBuffer(), rotatedDeg }
+}
+
+/**
+ * Computes a 64-bit perceptual difference hash (dHash) using the Rust SIMD engine for near-duplicate receipt detection.
+ */
+export function computeReceiptDhash(buffer: Buffer): { dhashHex: string; width: number; height: number } | null {
+  return tryComputeImageDhashRs(buffer)
 }
 
 /**

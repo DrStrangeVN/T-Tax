@@ -12,7 +12,7 @@ export default defineConfig({
     ],
     build: {
       rollupOptions: {
-        external: ["better-sqlite3", "sharp", "@napi-rs/canvas", "pdfjs-dist"]
+        external: ["better-sqlite3", "sharp", "@napi-rs/canvas", "pdfjs-dist", "@t-tax/engine-rs"]
       }
     }
   },

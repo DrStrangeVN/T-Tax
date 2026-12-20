@@ -19,3 +19,8 @@ export {
   resolvePitStatutoryParams
 } from "./accounting/pit-engine.js"
 export { DEFAULT_TCRM_BASE_URL } from "./accounting/crm-bridge.js"
+export type { RustEngineStatus } from "./native/engine-rs.js"
+export type { TaxRiskBlacklistEntry, TaxCodeLookupResult } from "./accounting/tax-risk.js"
+export type { HtkkFormCode, HtkkValidationIssue, HtkkValidationReport } from "./accounting/htkk-validator.js"
+export type { BankSyncProvider, BankSyncConnectionConfig, NormalizedBankWebhookEvent } from "./accounting/bank-sync.js"
+export type { AuditDefensePackResult } from "./export/audit-defense-pack.js"

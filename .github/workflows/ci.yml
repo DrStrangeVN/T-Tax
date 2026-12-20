@@ -15,6 +15,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/engine-rs
       - uses: pnpm/action-setup@v4
         with:
           version: 12.9.1
@@ -23,6 +29,8 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @t-tax/engine-rs test:rs
+      - run: pnpm --filter @t-tax/engine-rs build
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test

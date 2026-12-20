@@ -1,0 +1,26 @@
+{
+  "name": "@t-tax/engine-rs",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "*.node"
+  ],
+  "scripts": {
+    "build": "node scripts/build-native.mjs",
+    "build:mac-all": "node scripts/build-native.mjs --mac-all",
+    "typecheck": "node -e \"if (!require('node:fs').existsSync('index.d.ts')) process.exit(1)\"",
+    "test:rs": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test"
+  }
+}

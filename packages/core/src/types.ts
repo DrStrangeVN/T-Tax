@@ -367,6 +367,9 @@ export interface TaxAuditAnomaly {
     | "ARITHMETIC_MISMATCH"
     | "MISSING_MST_HIGH_VALUE"
     | "COMPLIANCE_FLAGGED"
+    | "WEEKEND_OR_HOLIDAY_INVOICE"
+    | "NEAR_THRESHOLD_SPLIT_SUSPECT"
+    | "INVENTORY_UNIT_PRICE_DEVIATION"
   severity: "critical" | "high" | "medium" | "info"
   title: string
   description: string

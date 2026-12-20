@@ -14,16 +14,31 @@ import {
   downloadGdtInvoiceXmlZip,
   fetchGdtCaptcha,
   getHistoricalExchangeRate,
+  getRustEngineStatus,
+  parseCassoWebhookPayload,
+  parsePayOsWebhookPayload,
+  parseSepayWebhookPayload,
   queryGdtInvoices,
+  renderNativeInvoicePdf,
+  safeAsciiFilename,
   testProviderVisionSupport,
+  verifyCassoWebhookAuth,
+  verifyPayOsWebhookPayload,
+  verifySepayWebhookAuth,
   type AccountingRegime,
+  type BankSyncConnectionConfig,
+  type BankSyncProvider,
   type CopilotAttachmentInput,
   type GdtInvoiceSummary,
+  type HtkkFormCode,
   type LLMProviderConfig,
   type LLMProviderType,
   type LineItemDTO,
   type OutgoingInvoiceTemplateData,
-  type TransactionDirection
+  type ParsedEInvoice,
+  type TaxRiskBlacklistEntry,
+  type TransactionDirection,
+  type XmlSignatureVerification
 } from "@t-tax/core"
 import { openTTaxDatabase, TTaxService, VaultStorage } from "@t-tax/db"
 import {
@@ -271,6 +286,7 @@ app.post("/api/auth", (c) => {
   return c.json({ ok: true })
 })
 app.use("/api/*", async (c, next) => {
+  if (c.req.path.startsWith("/api/webhooks/bank/")) return next()
   if (isLoopbackBindHost(HOST) && !bindConfig.tokenRequired) {
     const hostHdr = c.req.header("Host") ?? null
     if (!isAllowedWebLocalHostHeader(hostHdr)) {
@@ -282,6 +298,104 @@ app.use("/api/*", async (c, next) => {
   const origin = c.req.header("Origin")
   if (origin && origin !== new URL(c.req.url).origin) return c.json({ error: "Forbidden origin" }, 403)
   return next()
+})
+
+app.post("/api/webhooks/bank/:workspaceId/:provider", async (c) => {
+  const rl = checkAuthRateLimit(getClientRateKey(c.req.raw, getRemoteAddressFromEnv(c.env)))
+  if (!rl.allowed) {
+    c.header("Retry-After", String(rl.retryAfterSec))
+    return c.json({ error: "Too many webhook requests" }, 429)
+  }
+  const workspaceId = decodeURIComponent(c.req.param("workspaceId"))
+  const providerRaw = decodeURIComponent(c.req.param("provider")).toLowerCase()
+  if (providerRaw !== "sepay" && providerRaw !== "casso" && providerRaw !== "payos") {
+    return c.json({ error: "Unsupported bank webhook provider" }, 400)
+  }
+  const provider = providerRaw as BankSyncProvider
+  if (!service.listWorkspaces().some((ws) => ws.id === workspaceId)) {
+    return c.json({ error: "Workspace not found" }, 404)
+  }
+
+  const maxWebhookBytes = 1024 * 1024
+  const contentLenHdr = c.req.header("content-length")
+  if (contentLenHdr !== null) {
+    const declared = Number(contentLenHdr)
+    if (Number.isFinite(declared) && declared > maxWebhookBytes) {
+      return c.json({ error: "Webhook payload too large" }, 413)
+    }
+  }
+  let rawBody = ""
+  if (c.req.raw.body) {
+    const reader = c.req.raw.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) {
+          total += value.byteLength
+          if (total > maxWebhookBytes) {
+            await reader.cancel().catch(() => {})
+            return c.json({ error: "Webhook payload too large" }, 413)
+          }
+          chunks.push(value)
+        }
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    rawBody = Buffer.concat(chunks.map((ch) => Buffer.from(ch.buffer, ch.byteOffset, ch.byteLength))).toString("utf8")
+  } else {
+    rawBody = await c.req.raw.text()
+    if (Buffer.byteLength(rawBody, "utf8") > maxWebhookBytes) {
+      return c.json({ error: "Webhook payload too large" }, 413)
+    }
+  }
+
+  let payload: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(rawBody) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return c.json({ error: "Webhook payload must be a JSON object" }, 400)
+    }
+    payload = parsed as Record<string, unknown>
+  } catch {
+    return c.json({ error: "Invalid JSON payload" }, 400)
+  }
+
+  const conns = service.getBankSyncConnections(workspaceId, { decrypt: decryptStr })
+  const connCfg = conns.find((item) => item.provider === provider && item.enabled)
+  const secret = connCfg?.webhookSecret?.trim() || ""
+  // Fail-closed: reject whenever connection is missing, disabled, or has no secret configured
+  if (!connCfg || !secret) {
+    return c.json({ error: "Unauthorized — bank webhook secret not configured" }, 401)
+  }
+
+  const headers: Record<string, string | undefined> = {}
+  c.req.raw.headers.forEach((v, k) => {
+    headers[k.toLowerCase()] = v
+  })
+  const verified =
+    provider === "sepay"
+      ? verifySepayWebhookAuth(headers, secret)
+      : provider === "casso"
+        ? verifyCassoWebhookAuth(headers, rawBody, secret)
+        : verifyPayOsWebhookPayload(payload, secret)
+  if (!verified) {
+    return c.json({ error: "Unauthorized — invalid webhook signature" }, 401)
+  }
+
+  const events =
+    provider === "sepay"
+      ? parseSepayWebhookPayload(payload)
+      : provider === "casso"
+        ? parseCassoWebhookPayload(payload)
+        : parsePayOsWebhookPayload(payload)
+  const result = service.ingestBankSyncEvents(workspaceId, provider, events, {
+    autoMatchThreshold: connCfg.autoMatchThreshold ?? 0.9
+  })
+  return c.json({ ok: true, received: events.length, ...result })
 })
 const savedProviders = (wsId: string): LLMProviderConfig[] => {
   const data = service.getAppData<{ providers?: LLMProviderConfig[] }>(wsId, "llm_providers")
@@ -791,6 +905,40 @@ app.post("/api/rpc", async (c) => {
         return c.json(
           await callExternalMcpTool(args[0] as never, args[1] as string, (args[2] as Record<string, unknown>) ?? {})
         )
+      case "getRustEngineStatus":
+        return c.json(getRustEngineStatus())
+      case "getTaxRiskBlacklist":
+        return c.json(service.getTaxRiskBlacklist(args[0] as string))
+      case "saveTaxRiskBlacklist":
+        return c.json(service.saveTaxRiskBlacklist(args[0] as string, args[1] as TaxRiskBlacklistEntry[] | string))
+      case "scanWorkspaceTaxRisks":
+        return c.json(
+          await service.scanWorkspaceTaxRisks(
+            args[0] as string,
+            args[1] as { dateFrom?: string; dateTo?: string; forceRefresh?: boolean } | undefined
+          )
+        )
+      case "getBankSyncConnections":
+        return c.json(service.getBankSyncConnections(args[0] as string, { maskSecrets: true }))
+      case "saveBankSyncConnections":
+        return c.json(
+          service.saveBankSyncConnections(
+            args[0] as string,
+            args[1] as BankSyncConnectionConfig[],
+            encryptStr,
+            decryptStr
+          )
+        )
+      case "syncBankConnectionNow":
+        return c.json(await service.syncBankConnectionNow(args[0] as string, args[1] as string, decryptStr))
+      case "validateHtkkDeclaration":
+        return c.json(
+          service.validateHtkkDeclaration(
+            args[0] as string,
+            args[1] as HtkkFormCode,
+            (args[2] as Record<string, unknown>) ?? {}
+          )
+        )
       default:
         return c.text(`Unsupported RPC method: ${body.method}`, 400)
     }
@@ -861,18 +1009,47 @@ app.post("/api/export-custom", async (c) => {
         | "general_journal"
         | "cash_s07"
         | "bank_s08"
+        | "audit_defense_pack"
+        | "native_invoice_pdf"
       workspaceId?: string
       accountCode?: string
       sectorCode?: never
       filters?: never
       items?: never
       report?: never
+      parsed?: ParsedEInvoice
+      signature?: XmlSignatureVerification
+      filename?: string
       asOfDate?: string
       priorCarryForwardVnd?: number
       autoExcludeNonCashFromCt25?: boolean
       ct37AdjustDecreaseVnd?: number
       ct38AdjustIncreaseVnd?: number
     }>(c.req.raw, getMaxRpcBodyBytes())
+    if (body.type === "audit_defense_pack") {
+      const pack = await service.exportAuditDefensePack(
+        body.workspaceId!,
+        body.filters as { dateFrom?: string; dateTo?: string; transactionIds?: string[] } | undefined
+      )
+      return new Response(new Uint8Array(pack.zipBuffer), {
+        headers: {
+          "Content-Type": "application/zip",
+          "Content-Disposition": `attachment; filename="${safeAsciiFilename(pack.filename)}"`
+        }
+      })
+    }
+    if (body.type === "native_invoice_pdf") {
+      if (!body.parsed) return c.text("Missing parsed invoice payload", 400)
+      const pdfBuf = renderNativeInvoicePdf(body.parsed, body.signature)
+      if (!pdfBuf) return c.text("Rust PDF engine unavailable on this runtime", 503)
+      const outName = safeAsciiFilename(body.filename || `${body.parsed.symbol || "HD"}_${body.parsed.invoiceNumber || "export"}.pdf`)
+      return new Response(new Uint8Array(pdfBuf), {
+        headers: {
+          "Content-Type": "application/pdf",
+          "Content-Disposition": `attachment; filename="${outName.endsWith(".pdf") ? outName : `${outName}.pdf`}"`
+        }
+      })
+    }
     const res =
       body.type === "ledger"
         ? await service.exportAccountLedgerExcel(body.workspaceId!, body.accountCode!, body.filters)

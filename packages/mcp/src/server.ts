@@ -7,10 +7,10 @@ import {
   ResourceTemplate
 } from "@modelcontextprotocol/server"
 import * as z from "zod/v4"
-import { DEFAULT_VN_LEGAL_RULES } from "@t-tax/core"
+import { DEFAULT_VN_LEGAL_RULES, getRustEngineStatus, type HtkkFormCode } from "@t-tax/core"
 import type { TTaxService } from "@t-tax/db"
 
-export const TTAX_MCP_VERSION = "0.3.0"
+export const TTAX_MCP_VERSION = "0.4.0"
 const CHARACTER_LIMIT = 25_000
 
 const ResponseFormatSchema = z
@@ -81,6 +81,7 @@ function buildServerInstructions(service: TTaxService, defaultWorkspaceId?: stri
     `- ttax_list_inventory_stock / ttax_record_inventory_movement: Stock Card (TK 152/156) with Weighted-Average/FIFO costing & automatic COGS (Nợ 632 / Có 156).`,
     `- ttax_receive_crm_invoice / ttax_import_crm_invoices: Idempotent T-CRM (:18820) -> T-Tax invoice bridge deduplicated by crmInvoiceId.`,
     `- ttax_list_counterparties / ttax_list_smart_rules: MST risk registry & auto-categorization rules.`,
+    `- ttax_engine_status / ttax_validate_htkk_xml / ttax_scan_tax_risks: Native Rust engine diagnostics, HTKK 5.x XML validator (01/GTGT, 03/TNDN, 01/CNKD, 05/KK-TNCN, 05/QTT-TNCN) & batch MST blacklist/risk scanner.`,
     `- Write tools (enforcing lockDate & ∑Nợ=∑Có): ttax_create_transaction, ttax_create_journal_voucher, ttax_apply_smart_rule, ttax_post_pit_payroll, ttax_record_inventory_movement, ttax_receive_crm_invoice, ttax_import_crm_invoices.`
   ].join("\n")
 }
@@ -369,6 +370,30 @@ export const TTAX_MCP_TOOL_CATALOG: TTaxMcpToolDescriptor[] = [
     sampleArgs: {
       crm_base_url: "http://127.0.0.1:18820"
     }
+  },
+  {
+    name: "ttax_engine_status",
+    title: "Trạng thái Rust Native Engine",
+    description: "Kiểm tra trạng thái nạp @t-tax/engine-rs (XML/XLSX/PDF/Image-dHash/ZIP-SHA256) và kiến trúc máy.",
+    readOnly: true,
+    category: "read",
+    sampleArgs: { response_format: "json" }
+  },
+  {
+    name: "ttax_validate_htkk_xml",
+    title: "Kiểm tra Cấu trúc Tờ khai HTKK 5.x",
+    description: "Kết xuất và kiểm tra hợp lệ cấu trúc XML, MST, kỳ tính thuế và bất biến số học cho 01/GTGT, 03/TNDN, 01/CNKD, 05/KK-TNCN, 05/QTT-TNCN.",
+    readOnly: true,
+    category: "analytics",
+    sampleArgs: { form_code: "01/GTGT", response_format: "markdown" }
+  },
+  {
+    name: "ttax_scan_tax_risks",
+    title: "Quét Rủi ro MST Hàng loạt",
+    description: "Đối chiếu toàn bộ MST đối tác và hóa đơn với danh sách đen rủi ro thuế và trạng thái đã cache (hoặc VietQR khi bật allow_online).",
+    readOnly: true,
+    category: "analytics",
+    sampleArgs: { allow_online: false, response_format: "markdown" }
   }
 ]
 
@@ -1150,6 +1175,97 @@ export function createTTaxMcpServer(service: TTaxService, opts: TTaxMcpServerOpt
         )
       ].join("\n")
       return formatResult(response_format, md, { count: items.length, totalValueVnd: totalValue, items })
+    })
+  )
+
+  // ttax_engine_status
+  server.registerTool(
+    "ttax_engine_status",
+    {
+      title: "Rust Native Engine Status",
+      description: "Inspect whether @t-tax/engine-rs native acceleration addon is loaded, version, platform/arch, and active engines.",
+      inputSchema: z.strictObject({
+        response_format: ResponseFormatSchema
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    wrap("ttax_engine_status", ({ response_format }) => {
+      const status = getRustEngineStatus()
+      const md = status.loaded
+        ? `# Rust Native Engine: **READY** (${status.name} v${status.version})\n- Platform: \`${status.platform}-${status.arch}\`\n- Binary: \`${status.filename}\`\n- Features: ${status.features.join(", ")}`
+        : `# Rust Native Engine: **FALLBACK (JS)**\n- Platform: \`${status.platform}-${status.arch}\`\n- Error: ${status.error ?? "not loaded"}`
+      return formatResult(response_format, md, status as unknown as Record<string, unknown>)
+    })
+  )
+
+  // ttax_validate_htkk_xml
+  server.registerTool(
+    "ttax_validate_htkk_xml",
+    {
+      title: "Validate HTKK 5.x Declaration XML",
+      description: "Generate and structurally validate HTKK 5.x XML for 01/GTGT, 03/TNDN, 01/CNKD, 05/KK-TNCN, or 05/QTT-TNCN (envelope, MST, dates, arithmetic checks).",
+      inputSchema: z.strictObject({
+        workspace_id: z.string().optional(),
+        form_code: z.enum(["01/GTGT", "03/TNDN", "01/CNKD", "05/KK-TNCN", "05/QTT-TNCN"]).default("01/GTGT"),
+        date_from: z.string().optional(),
+        date_to: z.string().optional(),
+        response_format: ResponseFormatSchema
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    wrap("ttax_validate_htkk_xml", ({ workspace_id, form_code, date_from, date_to, response_format }) => {
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
+      const opts: Record<string, unknown> = {}
+      if (date_from) opts.dateFrom = date_from
+      if (date_to) opts.dateTo = date_to
+      const report = service.validateHtkkDeclaration(wsId, form_code as HtkkFormCode, opts)
+      const md = [
+        `# Kiểm tra HTKK 5.x — **${report.formCode}**: ${report.valid ? "HỢP LỆ" : "CÓ LỖI"}`,
+        `- Mã tờ khai: \`${report.maTKhai ?? "?"}\` · MST: \`${report.taxCode ?? "?"}\` · Kỳ: \`${report.period ?? "?"}\``,
+        `- Lỗi: **${report.errors.length}** · Cảnh báo: **${report.warnings.length}**`,
+        ...report.errors.map((e) => `- [LỖI] \`${e.code}\` (${e.field}): ${e.message}`),
+        ...report.warnings.map((w) => `- [CẢNH BÁO] \`${w.code}\` (${w.field}): ${w.message}`)
+      ].join("\n")
+      return formatResult(response_format, md, report as unknown as Record<string, unknown>)
+    })
+  )
+
+  // ttax_scan_tax_risks
+  server.registerTool(
+    "ttax_scan_tax_risks",
+    {
+      title: "Batch Scan Counterparty Tax Risks",
+      description: "Scan all workspace counterparties and invoice MSTs against local tax-risk blacklist and cached status (or live VietQR when allow_online=true).",
+      inputSchema: z.strictObject({
+        workspace_id: z.string().optional(),
+        allow_online: z.boolean().default(false),
+        force_refresh: z.boolean().default(false),
+        date_from: z.string().optional(),
+        date_to: z.string().optional(),
+        response_format: ResponseFormatSchema
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    wrap("ttax_scan_tax_risks", async ({ workspace_id, allow_online, force_refresh, date_from, date_to, response_format }) => {
+      const wsId = resolveWorkspaceId(service, workspace_id, getDefaultWs())
+      const offlineFetcher = async (taxCode: string) => ({
+        taxCode,
+        found: false,
+        status: "unknown" as const,
+        source: "offline-mcp",
+        checkedAt: new Date().toISOString()
+      })
+      const report = await service.scanWorkspaceTaxRisks(wsId, {
+        dateFrom: date_from,
+        dateTo: date_to,
+        forceRefresh: allow_online ? force_refresh : false,
+        fetcher: allow_online ? undefined : offlineFetcher
+      })
+      const md = [
+        `# Quét Rủi ro MST (${report.checkedCount} mã)`,
+        `- Rủi ro / Danh sách đen: **${report.riskCount}** · Ngừng hoạt động: **${report.closedCount}** · Tạm nghỉ: **${report.inactiveCount}** · Điểm tuân thủ: **${report.auditReport.healthScore}/100**`
+      ].join("\n")
+      return formatResult(response_format, md, report as unknown as Record<string, unknown>)
     })
   )
 
