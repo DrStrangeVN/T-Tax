@@ -111,29 +111,58 @@ export function registerIpcHandlers(params: {
     nativeTheme.themeSource = mode
   })
 
-  ipcMain.handle("ttax:window-action", (_ev, action: "minimize" | "maximize" | "close" | "open-main") => {
-    const win = params.getMainWindow()
-    if (!win) return
-    if (action === "minimize") win.minimize()
-    else if (action === "maximize") {
-      if (win.isMaximized()) win.unmaximize()
-      else win.maximize()
-    } else if (action === "close") win.close()
-    else if (action === "open-main") {
-      if (win.isMinimized()) win.restore()
-      win.show()
-      win.focus()
+  ipcMain.handle(
+    "ttax:window-action",
+    (
+      _ev,
+      action:
+        | "minimize"
+        | "maximize"
+        | "close"
+        | "open-main"
+        | "quit"
+        | "open-dashboard"
+        | "open-unsorted"
+        | "open-accounting"
+        | "open-counterparties"
+        | "open-copilot"
+        | "open-settings"
+    ) => {
+      if (action === "quit") {
+        app.quit()
+        return
+      }
+      const win = params.getMainWindow()
+      if (!win) return
+      if (action === "minimize") win.minimize()
+      else if (action === "maximize") {
+        if (win.isMaximized()) win.unmaximize()
+        else win.maximize()
+      } else if (action === "close") win.close()
+      else if (action === "open-main" || action.startsWith("open-")) {
+        if (win.isMinimized()) win.restore()
+        win.show()
+        win.focus()
+        if (action !== "open-main") {
+          win.webContents.send("ttax:menu-command", `nav:${action.slice(5)}`)
+        }
+      }
     }
-  })
+  )
 
   ipcMain.handle("ttax:rpc", async (_ev, method: string, args: unknown[] = []) => {
     switch (method) {
       case "listWorkspaces":
         service.ensureWorkspace()
         return service.listWorkspaces()
-      case "setActiveWorkspace":
-        params.onWorkspaceChanged?.(String(args[0] || ""))
+      case "setActiveWorkspace": {
+        const wsId = String(args[0] || "")
+        params.onWorkspaceChanged?.(wsId)
+        if (wsId) {
+          params.getMainWindow()?.webContents.send("ttax:menu-command", `ws:${wsId}`)
+        }
         return
+      }
       case "createWorkspace":
         return service.createWorkspace(args[0] as Parameters<TTaxService["createWorkspace"]>[0])
       case "updateWorkspace":

@@ -333,14 +333,36 @@ export function TTaxApp() {
       } else if (cmd === "export-htkk" && activeWorkspace) {
         const res = await transport.exportReport(activeWorkspace.id, "htkk_in")
         if (!res.canceled) showToast(`Đã xuất tệp: ${res.savedPath}`, "ok")
+      } else if (cmd.startsWith("nav:")) {
+        const page = cmd.slice(4) as NavPage
+        if (NAV_ORDER.includes(page)) setActivePage(page)
+      } else if (cmd.startsWith("ws:")) {
+        const wsId = cmd.slice(3)
+        if (wsId && workspaces.some((w) => w.id === wsId)) {
+          setActiveWsId(wsId)
+        }
       }
     })
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== PREFS_KEY || !e.newValue) return
+      try {
+        const next = JSON.parse(e.newValue) as Partial<UiPreferences>
+        if (next.themeMode) setThemeMode(next.themeMode)
+        if (next.activeWorkspaceId && workspaces.some((w) => w.id === next.activeWorkspaceId)) {
+          setActiveWsId(next.activeWorkspaceId)
+        }
+      } catch {
+        // ignore malformed prefs
+      }
+    }
+    window.addEventListener("storage", onStorage)
     return () => {
       offTheme?.()
       offDrop?.()
       offMenu?.()
+      window.removeEventListener("storage", onStorage)
     }
-  }, [transport, refreshCounts, activeWorkspace, showToast])
+  }, [transport, refreshCounts, activeWorkspace, workspaces, showToast])
 
   // Global keyboard shortcuts (⌘K, ⌘\, ⌘1..9)
   useEffect(() => {

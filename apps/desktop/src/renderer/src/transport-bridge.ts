@@ -3,7 +3,20 @@ import type { TTaxTransport } from "@t-tax/ui"
 export interface DesktopBridge {
   getPlatform: () => Promise<"macos" | "windows" | "linux">
   setThemeSource: (mode: "dark" | "light" | "system") => Promise<void>
-  windowAction: (action: "minimize" | "maximize" | "close" | "open-main") => Promise<void>
+  windowAction: (
+    action:
+      | "minimize"
+      | "maximize"
+      | "close"
+      | "open-main"
+      | "quit"
+      | "open-dashboard"
+      | "open-unsorted"
+      | "open-accounting"
+      | "open-counterparties"
+      | "open-copilot"
+      | "open-settings"
+  ) => Promise<void>
   getNativeFilePaths: (files: File[]) => string[]
   onNativeThemeChange: (cb: (info: { shouldUseDarkColors: boolean; reduceTransparency: boolean }) => void) => () => void
   onFilesDroppedFromTray: (cb: () => void) => () => void

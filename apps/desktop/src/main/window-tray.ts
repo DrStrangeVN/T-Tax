@@ -39,14 +39,16 @@ export function createTrayController(params: {
   tray.setToolTip("T-Tax — Trợ lý Kế toán & Hóa đơn")
 
   const popover = new BrowserWindow({
-    width: 364,
-    height: 440,
+    width: 368,
+    height: 452,
     show: false,
     frame: false,
     resizable: false,
     movable: false,
     alwaysOnTop: true,
     skipTaskbar: true,
+    hasShadow: true,
+    roundedCorners: process.platform === "darwin",
     transparent: process.platform === "darwin",
     backgroundColor: process.platform === "darwin" ? "#00000000" : "#161923",
     vibrancy: process.platform === "darwin" ? "popover" : undefined,

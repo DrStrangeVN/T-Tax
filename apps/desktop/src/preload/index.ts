@@ -5,8 +5,20 @@ const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke("ttax:
 const api = {
   getPlatform: () => ipcRenderer.invoke("ttax:platform") as Promise<"macos" | "windows" | "linux">,
   setThemeSource: (mode: "dark" | "light" | "system") => ipcRenderer.invoke("ttax:set-theme-source", mode),
-  windowAction: (action: "minimize" | "maximize" | "close" | "open-main") =>
-    ipcRenderer.invoke("ttax:window-action", action),
+  windowAction: (
+    action:
+      | "minimize"
+      | "maximize"
+      | "close"
+      | "open-main"
+      | "quit"
+      | "open-dashboard"
+      | "open-unsorted"
+      | "open-accounting"
+      | "open-counterparties"
+      | "open-copilot"
+      | "open-settings"
+  ) => ipcRenderer.invoke("ttax:window-action", action),
   getNativeFilePaths: (files: File[]): string[] =>
     files.map((f) => {
       try {

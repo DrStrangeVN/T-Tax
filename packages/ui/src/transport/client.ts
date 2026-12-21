@@ -74,7 +74,20 @@ export interface TTaxTransport {
   platform: "macos" | "windows" | "linux" | "web"
   isDesktop: boolean
   setThemeSource?: (mode: "dark" | "light" | "system") => Promise<void>
-  windowAction?: (action: "minimize" | "maximize" | "close" | "open-main") => Promise<void>
+  windowAction?: (
+    action:
+      | "minimize"
+      | "maximize"
+      | "close"
+      | "open-main"
+      | "quit"
+      | "open-dashboard"
+      | "open-unsorted"
+      | "open-accounting"
+      | "open-counterparties"
+      | "open-copilot"
+      | "open-settings"
+  ) => Promise<void>
   onNativeThemeChange?: (cb: (info: { shouldUseDarkColors: boolean; reduceTransparency: boolean }) => void) => () => void
   onFilesDroppedFromTray?: (cb: () => void) => () => void
   onBatchAnalyzeProgress?: (cb: (ev: BatchAnalyzeProgressEvent) => void) => () => void
